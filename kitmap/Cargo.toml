@@ -1,0 +1,18 @@
+[package]
+name = "kitmap"
+version = "0.1.0"
+edition = "2024"
+description = "Embedded document store — JSON-like, .kitmap file, fast writes, B+Tree index, json!{} query."
+
+[dependencies]
+velox = { path = "../velox" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
+crc32fast = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

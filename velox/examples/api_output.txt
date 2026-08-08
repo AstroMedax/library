@@ -1,0 +1,78 @@
+read            : [104, 101, 108, 108, 111, 32, 118, 101, 108, 111, 120, 10]
+read_string     : "hello velox\n"
+chunks_total    : 12
+chunks_range    : [[104, 101], [108, 108], [111]]
+skip+copy_to    : [118, 101, 108, 111, 120, 10] (len 6)
+skip_position   : Ok(12)
+write           : "alpha"
+write_buffered  : "beta"
+write_fast      : "gamma"
+append          : "gamma+delta"
+writer_bytes    : 10
+writer_capacity : 4
+chunk_finish    : "0123456789"
+atomic_commit   : "atomic"
+atomic_buffered : "fast"
+sanitize_normal : "photo.jpg"
+sanitize_clean  : "a_b_c"
+sanitize_trim   : "report 2026.txt"
+sanitize_trav   : Err("path traversal detected: file name '.._evil' escapes the directory")
+is_trav_yes     : true
+is_trav_no      : false
+safe_join_port  : "data\\photo.jpg"
+safe_join       : "C:\\Users\\LENOVO\\AppData\\Local\\Temp\\velox_api_demo_8984\\photo.jpg"
+safe_join_err   : Err("path traversal detected: file name '.._.._etc' escapes the directory")
+ensure_inside   : true
+ensure_outside  : Err("path traversal detected: '\\\\?\\C:\\Users\\LENOVO\\AppData\\Local\\Temp\\velox_api_demo_8984\\out\\f.txt' is outside '\\\\?\\C:\\Users\\LENOVO\\AppData\\Local\\Temp\\velox_api_demo_8984\\in'")
+pretty_unix     : "a/b/c"
+pretty_win      : "a\\b\\c"
+pretty_uni_dbl  : "a//b//c"
+pretty_json     : "a\\/b\\/c"
+pretty_dedup    : "a/b/c"
+copy            : 100000 bytes
+copy_parallel   : 100000 bytes
+copy_batch      : total=3 ok=2 failed=1
+move_file       : src_exists=false dst_exists=true
+exists          : true
+is_file         : true
+is_dir          : false
+size            : 12
+remove_existed  : false
+shared_read_at  : [104, 101, 108, 108] (n=4)
+shared_to_end   : [111, 32, 118, 101, 108, 111, 120, 10]
+shared_len      : 12
+map_len         : 12
+map_is_empty    : false
+map_read_at     : Some([104, 101, 108, 108, 111])
+map_chunks_total: 12
+detect_png      : ext=png mime=image/png image=true
+detect_pdf      : ext=pdf doc=true
+detect_jpg      : ext=jpg image=true
+detect_gif      : ext=gif image=true
+detect_zip      : ext=zip archive=true
+detect_exe      : ext=exe dangerous=true
+detect_wav      : ext=wav audio=true
+detect_docx     : ext=docx desc=Microsoft Office Document
+detect_empty    : ext="" desc=Empty File
+detect_file     : ext=png mime=image/png
+validate_ok     : None
+validate_bad    : Some("Extension 'jpg' does not match detected type 'png'")
+is_text         : true
+is_text_empty   : false
+is_binary       : true
+encode_hex      : deadbeef
+encode_hex_upper: DEADBEEF
+decode_hex      : [222, 173, 190, 239]
+encode_base64   : aGVsbG8=
+decode_base64   : [104, 101, 108, 108, 111]
+read_u32_le     : Some(16909060)
+read_u16_be     : Some(258)
+write_u16_be    : n=Some(2) buf=[1, 2]
+err_display     : not found: C:\Users\LENOVO\AppData\Local\Temp\velox_api_demo_8984\tidak-ada.txt
+err_variant     : true
+async_read_at   : [53, 54, 55, 56] (n=4)
+async_to_end    : [48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
+async_len       : 10
+queue_to_end    : [104, 101, 108, 108, 111]
+queue_len       : 5
+queue_write_at  : [104, 101, 88, 89, 111]

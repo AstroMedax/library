@@ -1,0 +1,18 @@
+[package]
+name = "velox"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, safe, lock-free file I/O library. Atomic writes, mmap, parallel copy, path safety."
+
+[dependencies]
+memmap2 = { version = "0.9", optional = true }
+tokio = { version = "1", optional = true, features = ["fs", "io-util", "sync"] }
+
+[features]
+default = ["mmap", "async"]
+mmap = ["dep:memmap2"]
+async = ["dep:tokio"]
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
