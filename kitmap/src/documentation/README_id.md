@@ -1,8 +1,8 @@
 # Kitmap — Panduan Lengkap
 
-> **Versi:** 0.1.0 | **Edition:** Rust 2024 | **Tests:** 91 lulus (83 unit + 8 doctest) | **Dependencies:** velox, serde_json, bincode, parking_lot, uuid, crc32fast
+> **Versi:** 0.1.0 | **Edition:** Rust 2024 | **Tests:** 135 lulus (134 unit + 11 doctest) | **Dependencies:** velox, serde_json, bincode, parking_lot, uuid, crc32fast, snap, zstd
 
-**Kitmap** adalah *embedded document store* untuk Rust — database JSON single-file dengan ekstensi `.kitmap`. Anda menyimpan document `serde_json::Value` apa pun, mencarinya dengan query gaya MongoDB (`json!{}`), dan meng-index primary key (`id`) menggunakan **B+Tree on-disk**. Semua contoh di bawah diverifikasi dari kode asli (lihat test suite di `src/`).
+**Kitmap** adalah *embedded document store* untuk Rust — database JSON single-file dengan ekstensi `.kitmap`. Anda menyimpan document `serde_json::Value` apa pun, mencarinya dengan query gaya MongoDB (`json!{}`), dan meng-index primary key (`id`) menggunakan **B+Tree on-disk**. Field dokumen lain dapat di-index secara opsional (secondary index) untuk mempercepat query kesetaraan/rentang. Semua contoh di bawah diverifikasi dari kode asli (lihat test suite di `src/`).
 
 ---
 
@@ -22,6 +22,8 @@
   - [5. Delete — `delete_by_id`, `delete_by_filter`, `delete()`](#5-delete--delete_by_id-delete_by_filter-delete)
   - [6. Query — `query()`, `which`, `sort`, `sort_desc`, `limit`, `collect`](#6-query--query-which-sort-sort_desc-limit-collect)
   - [7. Compact & Flush — `compact`, `flush`](#7-compact--flush--compact-flush)
+  - [7.1 Secondary Index — `create_index`, `drop_index`, `indexes`](#71-secondary-index--create_index-drop_index-indexes)
+  - [7.2 Info Store — `info`](#72-info-store--info)
 - [Bahasa Query (.kitmap)](#bahasa-query-kitmap)
   - [A. Equality — `"field": value`](#a-equality--field-value)
   - [B. Operator Perbandingan — `">"`, `">="`, `"<"`, `"<="`, `"!="`](#b-operator-perbandingan--)
@@ -31,7 +33,7 @@
   - [F. AND Implisit](#f-and-implisit)
 - [Format File .kitmap](#format-file-kitmap)
 - [Arsitektur Internal](#arsitektur-internal)
-  - [Storage Layer (velox + pwrite)](#storage-layer-velox--pwrite)
+  - [Storage Layer (V3 hybrid)](#storage-layer-v3-hybrid)
   - [B+Tree Index](#btree-index)
 - [Error Handling](#error-handling)
 - [Batasan & Catatan Desain](#batasan--catatan-desain)
@@ -134,6 +136,8 @@ let dewasa = db.query()
 ```rust
 pub fn create(path: impl AsRef<Path>) -> KitmapResult<PathBuf>
 pub fn create_with_schema<T>(path: impl AsRef<Path>) -> KitmapResult<PathBuf>
+pub fn create_opt(path: impl AsRef<Path>, options: KitmapOptions) -> KitmapResult<PathBuf>
+pub fn create_with_schema_opt<T>(path: impl AsRef<Path>, options: KitmapOptions) -> KitmapResult<PathBuf>
 where
     T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
 ```
@@ -145,6 +149,7 @@ Perilaku:
 - **Folder parent otomatis dibuat** bila belum ada.
 - **Overwrite** — kalau file sudah ada, isinya diganti file kosong baru.
 - Return `PathBuf` final — file bisa langsung dibuka via `open`.
+- Varian `_opt` (`create_opt` / `create_with_schema_opt`) menerima `KitmapOptions` — field di `options.indexes` di-**pre-register** sebagai index sekunder kosong di catalog, sehingga `open` nanti (dengan opsi apa pun, bahkan default) langsung memakainya.
 
 ```rust
 use kitmap::prelude::*;
@@ -450,14 +455,101 @@ db.compact().unwrap();
 db.flush().unwrap();
 ```
 
-**Cara kerja `compact`:**
-1. Scan semua document yang masih aktif.
-2. Tulis file sementara (`.compact.<pid>.kitmap`) berisi dokumen-dokumen itu saja.
+**Cara kerja `compact` (format V3):**
+1. Ambil write guard eksklusif `lifecycle`.
+2. Tulis file sementara (`.compact.<pid>.kitmap`) berisi seluruh state RAM (header + index page + semua blok cold + hot slot) via `velox::write` (atomik).
 3. `rename` file sementara menimpa file asli.
-4. `Storage::reload()` — clear page cache + baca ulang header.
-5. Rebuild `BTree` dari `root_page_id` baru.
+4. `Storage::reload()` — buka ulang handle file, clear cache, baca ulang header.
 
-> `flush` menulis header (64B) secara in-place lalu `fsync` ke disk. `insert` biasa sudah durable (fsync per page + header); `insert_fast` melewati fsync, jadi panggil `flush` setelah ledakan insert fast bila ingin datanya tersimpan.
+Selain dipanggil manual, `compact` juga berjalan **otomatis** dari `insert_with_id`: saat index B+Tree mendekati cold region (`index_space_exhausted()`, ambang `INDEX_SPACE_THRESHOLD`), insert memicu `compact_internal()` tanpa harus memanggil `compact()`.
+
+> `flush` menulis header (128B) secara in-place lalu `fsync` ke disk. `insert` biasa sudah durable (fsync per page + header); `insert_fast` melewati fsync, jadi panggil `flush` setelah ledakan insert fast bila ingin datanya tersimpan.
+
+### 7.1 Secondary Index — `create_index`, `drop_index`, `indexes`
+
+```rust
+pub fn create_index(&self, field: &str) -> KitmapResult<()>
+pub fn drop_index(&self, field: &str) -> KitmapResult<bool>
+pub fn indexes(&self) -> Vec<String>
+```
+
+Selain B+Tree primary (id), Anda bisa membuat **secondary index** pada field dokumen untuk mempercepat query kesetaraan (`"field": value`), keanggotaan (`"in"`), dan rentang (`">"`, `">="`, `"<"`, `"<="`):
+
+```rust
+let db = Kitmap::open("users.kitmap").unwrap();
+
+// Buat index pada field "name" (idempoten — skip bila sudah ada)
+db.create_index("name").unwrap();
+
+// Query kesetaraan kini memakai index (tanpa full-scan)
+let ids = db.query().which(json!({"name": "budi"})).unwrap()
+    .collect_ids().unwrap();
+
+// Daftar index yang aktif (terurut)
+println!("{:?}", db.indexes()); // ["name"]
+
+// Hapus index (false bila field tidak ter-index)
+let removed = db.drop_index("name").unwrap();
+```
+
+**Cara membuat index:** `create_index` langsung membangun index dari **semua** dokumen yang sudah ada di file. Anda juga bisa membuat index saat `open` lewat `KitmapOptions` (atau builder `with_index`):
+
+```rust
+let db = Kitmap::open_opt("users.kitmap", KitmapOptions {
+    indexes: vec!["name".to_string(), "city".to_string()],
+    ..Default::default()
+}).unwrap();
+
+// Setara dengan builder (definisikan opsi dulu, lalu pakai):
+let opts = KitmapOptions::new().with_index("name").with_index("city");
+let db = Kitmap::open_with_schema_opt::<User>("users", opts).unwrap();
+```
+
+**Index saat `create`:** varian `create_opt` / `create_with_schema_opt` menerima `KitmapOptions` yang sama — field di `indexes` di-**pre-register** sebagai index kosong di catalog saat file dibuat, jadi `open` berikutnya (dengan opsi apa pun) langsung memakainya:
+
+```rust
+// File dibuat dengan index "name" sudah terdaftar sejak lahir.
+let path = Kitmap::create_with_schema_opt::<User>("data/admins",
+    KitmapOptions::new().with_index("name")).unwrap();
+let db = Kitmap::open_with_schema::<User>(path).unwrap(); // index "name" aktif
+```
+
+**Bagaimana index bekerja:**
+- Setiap field ter-index punya **B+Tree sekunder** tersendiri dengan key `Vec<u8>` yang **sortable** (null, bool, number, string — urutan byte-nya mengikuti urutan nilai), disimpan di page bertipe `catalog` dan di-refer dari header (`secondary_root`). Index bersifat **persisten** — dibaca ulang otomatis saat `open`.
+- **Maintenance otomatis**: `insert` menambah entry, `delete` menghapusnya (doc dibaca sebelum tombstone), `update` ikut lewat route delete+insert, dan `compact` membangun ulang semua index di file baru.
+- **Duplicate value diizinkan** — index bukan unique constraint; satu nilai bisa menunjuk ke banyak dokumen.
+
+**Fallback full-scan:** index hanya *optimasi* — hasil scan index selalu di-eval ulang terhadap filter, dan query yang tidak bisa memakai index (mis. `"!="`, `"not_in"`, `"$or"`, atau nilai array/object yang tak bisa di-encode) otomatis **fallback ke full-scan** yang tetap benar. Dengan demikian `create_index` tidak pernah mengubah hasil query, hanya mempercepat sebagian.
+
+### 7.2 Info Store — `info`
+
+```rust
+pub fn info(&self) -> KitmapResult<StoreInfo>
+```
+
+Ambil info lengkap store dalam satu panggilan — isi **header format V3**, ukuran file, **index sekunder yang aktif**, dan opsi pembukaan. Berguna untuk diagnosis/instrumentasi. Return struct `StoreInfo` (`serde::Serialize` — bisa langsung dipakai di respon server):
+
+```rust
+let info = db.info().unwrap();
+println!("path  : {}", info.path);              // "data/users.kitmap"
+println!("bytes : {}", info.file_size);         // ukuran file di disk
+println!("docs  : {}", info.header.doc_count);  // jumlah document aktif
+println!("index : {:?}", info.indexes.iter().map(|i| &i.field).collect::<Vec<_>>());
+// → ["name"]
+```
+
+Struktur `StoreInfo`:
+
+| Field | Tipe | Keterangan |
+|-------|------|------------|
+| `path` | `String` | Path file `.kitmap` (dengan ekstensi) |
+| `file_size` | `u64` | Ukuran file di disk (byte) |
+| `header` | `HeaderInfo` | Semua field header V3 (lihat di bawah) |
+| `indexes` | `Vec<IndexInfo>` | Index aktif: `{ field, root_page_id }`, urut alfabet |
+| `cache_limit_bytes` | `Option<usize>` | Batas RAM cache dari opsi buka (`None` = tanpa batas) |
+| `lock` | `bool` | Apakah sidecar `.kitlock` diambil saat buka |
+
+`HeaderInfo` berisi field mentah dari 128-byte header: `version`, `page_size`, `doc_count`, `root_page_id`, `free_page_id`, `next_page_id`, `schema_fingerprint`, `active_data_page`, `next_data_page_id`, `cold_start_offset`, `hot_slot_offset`, `secondary_root`. Builder `KitmapOptions` juga kini punya `with_cache_limit_bytes(bytes)` dan `with_lock(bool)` di samping `with_index(field)`.
 
 ### 8. Ekspor JSON — `export_raw`
 
@@ -478,7 +570,7 @@ Hasilnya bukan array document saja, melainkan **dump penuh struktur file**:
 {
   "format": "kitmap",
   "magic": "KMAP",
-  "version": 2,
+  "version": 3,
   "page_size": 4096,
   "file": "data/users.kitmap",
   "header": {
@@ -486,6 +578,7 @@ Hasilnya bukan array document saja, melainkan **dump penuh struktur file**:
     "root_page_id": 0,
     "free_page_id": 18446744073709551615,
     "next_page_id": 2,
+    "next_data_page_id": 2,
     "schema_fingerprint": 0
   },
   "btree": {
@@ -502,9 +595,9 @@ Hasilnya bukan array document saja, melainkan **dump penuh struktur file**:
 }
 ```
 
-- `header` — metadata file: `doc_count`, `root_page_id`, `free_page_id` (kepala free-list; `u64::MAX` = kosong), `next_page_id`, `schema_fingerprint`.
+- `header` — metadata file: `doc_count`, `root_page_id`, `free_page_id` (kepala free-list; `u64::MAX` = kosong), `next_page_id`, `next_data_page_id`, `schema_fingerprint`.
 - `btree.pages` — semua node B+Tree: internal (`keys` + `children`), leaf (`keys` + `data_offsets` + `next_leaf`). `data_offsets` = `(page_id << 14) | slot`.
-- `data_pages` — record dokumen per **slot** dalam slot-page (`page_id`, `slot`, `id`, `deleted`, `doc`). Beberapa record berbagi satu page. Document yang sudah di-delete **tetap** diekspor dengan `deleted: true`.
+- `data_pages` — record dokumen per **slot** dalam data page (`page_id`, `slot`, `id`, `deleted`, `doc`). Beberapa record berbagi satu page. Data page aktif (hot slot) dan yang sudah di-seal ke cold region dibaca via `read_data_page`; `page_id` di sini = `data_id`. Document yang sudah di-delete **tetap** diekspor dengan `deleted: true`.
 - `free_list` — daftar page yang dibebaskan (bisa diklaim kembali oleh operasi insert).
 - Ditulis **atomik** (`velox::write`) — file tidak akan korup bila crash di tengah.
 - Mengembalikan `PathBuf` file JSON yang ditulis.
@@ -590,31 +683,53 @@ Cocok untuk ali (nama), citra (umur 35), dst. `$or` wajib berupa array of filter
 ## Format File .kitmap
 
 ```
-[Header 64B]   magic "KMAP", version(2), page_size, doc_count, root_page_id,
-               free_page_id, next_page_id, schema_fingerprint, active_page
-[Page 0]       root leaf page (B+Tree)
-[Page 1..N]    data pages (slot-page berisi banyak doc record) + internal node pages (B+Tree)
-[Free List]    page yang ditandai bebas (pointer 8 byte di dalam page)
-[Footer 32B]   page_count + checksum
+[Header 128B]  magic "KMAP", version(3), page_size, doc_count, root_page_id,
+               free_page_id, next_page_id, schema_fingerprint, active_data_page,
+               next_data_page_id, cold_start_offset, hot_slot_offset
+[Index Region] halaman B+Tree fixed 4KB (root di page 0) — pwrite in-place
+[Slack Reserve] gap ~3MB — ruang tumbuh index sebelum auto-compact
+[Cold Region]  blok data terkompresi variable-length:
+               [magic "KMB1"][data_id][len][kind][crc32][zstd(payload)]
+[Hot Slot]     satu data page aktif (4KB, uncompressed) di ujung file
 ```
 
-### Header (64 byte)
+### Header (128 byte)
 
 | Offset | Ukuran | Field |
 |--------|--------|-------|
 | 0 | 4 | magic `KMAP` |
-| 4 | 4 | `version` (2) |
+| 4 | 4 | `version` (3) |
 | 8 | 4 | `page_size` (4096) |
 | 12 | 8 | `doc_count` |
 | 20 | 8 | `root_page_id` |
 | 28 | 8 | `free_page_id` (header free-list; `u64::MAX` = null) |
-| 36 | 8 | `next_page_id` (mulai 1 karena page 0 = root) |
+| 36 | 8 | `next_page_id` (index page berikutnya; page 0 = root) |
 | 44 | 8 | `schema_fingerprint` (`0` = tanpa skema / legacy; hash `type_name::<T>()` saat `open_with_schema`) |
-| 52 | 8 | `active_page` — page data aktif untuk append record (V2) |
+| 52 | 8 | `active_data_page` — data page aktif (hot slot); `0` = belum ada |
+| 60 | 8 | `next_data_page_id` — data page berikutnya (dipakai sebagai `data_id` cold block) |
+| 68 | 8 | `cold_start_offset` — offset byte awal cold region (`HEADER_SIZE + SLACK_SIZE`) |
+| 76 | 8 | `hot_slot_offset` — offset byte hot slot (tepat di ujung cold region) |
+| 84 | 44 | reserved |
 
-`PageId::offset()` = `64 + page_id * 4096`.
+`PageId::offset()` = `128 + page_id * 4096`.
 
-### Document Record & Slot-Page (V2 — banyak record per page)
+### Cold Region — blok data terkompresi (V3)
+
+Data page yang sudah **penuh (sealed)** dikompres **zstd** (level 3) lalu di-append sebagai blok variable-length:
+
+```
+[magic "KMB1": 4][data_id: u64][len: u32][kind: u32][crc32: u32][payload zstd]
+```
+
+- `data_id` = `next_data_page_id` saat blok ditulis — nilai ini menjadi `page_id` data page tersebut.
+- `kind` = algoritma kompresi: `KIND_ZSTD` (1, default sejak T-033 — rasio jauh lebih baik untuk teks berulang, dekompresi tetap sangat cepat) atau `KIND_SNAPPY` (0) untuk blok dari file V3 lama.
+- `crc32` = `crc32fast` dari payload terkompresi — divalidasi saat decode (mismatch → error).
+- Blok di-append di `cold_end` (ujung cold region). Saat `open`, cold region di-scan via `velox::map` untuk membangun `block_index` (cache RAM) → blok dibaca **tanpa I/O**.
+- Hot slot (data page aktif, uncompressed) selalu berada tepat di ujung file (`hot_slot_offset`); saat penuh ia di-`seal` dan jadi blok cold baru, hot slot baru dialokasi di ujungnya.
+
+### Document Record & Slot-Page (banyak record per page)
+
+Layout internal **satu data page** — dipakai untuk hot slot maupun payload blok cold:
 
 ```
 [low: u32][high: u32]  [slot_0..slot_n: u32]  [record_n...record_0 (dari bawah ke atas)]
@@ -631,30 +746,28 @@ Cocok untuk ali (nama), citra (umur 35), dst. `$or` wajib berupa array of filter
 - `data_offset` di B+Tree = `(page_id << 14) | slot` (maks 2^18 page ≈ 1 GB file, 16.384 slot/page).
 - Update = tombstone record lama + append record baru di page yang sama (tanpa alokasi page baru).
 
-### Footer (32 byte)
-
-```
-[page_count: u64][checksum: u32]
-```
-
 ---
 
 ## Arsitektur Internal
 
-### Storage Layer (velox + pwrite)
+### Storage Layer (V3 hybrid)
 
 `Storage` (src/storage.rs) memegang **handle file persisten** dan menulis hanya byte yang berubah:
 
 | Operasi | API | Perilaku |
 |---------|-----|----------|
-| Baca page | `velox::map` (mmap) | zero-copy, tanpa syscall per baca |
-| Tulis page | `FileExt::write_at` (pwrite in-place) | menulis 4 KB pada offset page, extend file bila perlu |
-| Header | `FileExt::write_at` di offset 0 | menulis header 64B in-place |
+| Baca index page | `velox::map` (mmap) | zero-copy, tanpa syscall per baca |
+| Tulis index page | `FileExt::write_at` (pwrite in-place) | menulis 4 KB pada offset `128 + page_id*4096`, extend file bila perlu |
+| Header | `FileExt::write_at` di offset 0 | menulis header 128B in-place |
+| Tulis data | `append_hot` → `seal_hot` → `append_cold_block` | hot slot 4KB uncompressed di RAM + pwrite di EOF; bila penuh → kompres zstd + append cold block |
+| Baca data | `read_data_page` | hot dari RAM; cold dari cache **page mentah** (dekompres zstd + crc **sekali** saat cache-miss), lalu clone langsung |
 | fsync | `File::sync_data` | hanya mode durable (`insert`, bukan `insert_fast`) |
 
 Fitur tambahan:
-- **Page cache** (`page_cache: RwLock<Vec<Option<Vec<u8>>>>`) — page dibaca via mmap sekali, lalu di-cache di memori.
-- **Allocator** — `allocate_page()` memakai `next_page_id` dari header.
+- **Block index** (`block_index: RwLock<Vec<Option<Vec<u8>>>>`) — direktori blok cold (offset+len) di RAM; dibangun saat `open` dengan scan cold region (`load_state` via `velox::map`). **Cache** (`Cache`) menyimpan **page mentah hasil dekompres**, bukan blok terkompres — jadi baca berulang tidak mendekompres ulang. Dipakai juga oleh auto-recreate saat file hilang (blok terkompres di-encode ulang dari cache).
+- **Hot slot** (`hot_slot: RwLock<Vec<u8>>`) — data page aktif 4KB uncompressed; record baru di-append ke sini lalu di-pwrite ke `hot_slot_offset`.
+- **Slack Reserve** — gap `SLACK_SIZE` (3MB) antara index region dan cold region sebagai ruang tumbuh index; bila index mendekati cold region (`index_space_exhausted()`), insert memicu **auto-compact** (`compact_internal`).
+- **Allocator** — `allocate_page()` memakai `next_page_id` dari header (page index); data page memakai `next_data_page_id`.
 - **Free-list** — `free_page()` menyimpan pointer `next_free` di 8 byte pertama page.
 - **Reload** — `reload()` untuk compact: membuka ulang handle file (path sudah diganti oleh `rename`), clear cache, baca ulang header. Handle dibuka dengan share-mode `DELETE` (Windows) agar `rename` bisa mengganti file saat handle masih terbuka.
 
@@ -687,6 +800,8 @@ Fitur tambahan:
 - **Delete** — menghapus key + `data_offsets` dari leaf node. Tidak ada rebalance/underflow; ruang di-reclaim oleh `compact`.
 - **Range scan** — turun ke leaf pertama yang relevan, lalu ikuti rantai `next_leaf`.
 
+**Secondary index (opsional):** tiap field ter-index (lihat §7.1) punya **B+Tree sekunder** sendiri di modul `sindex.rs` — node internal type 4 / leaf type 3, key `Vec<u8>` **sortable** (kind null/bool/number/string; `sortable_f64` men-xor bit eksponen sehingga urutan byte = urutan nilai), nilai = `data_offset` u32 dari B+Tree utama. Root index didaftarkan di page tipe `catalog` dan direferensikan dari header (reserved `secondary_root`). Parameter: `MAX_KEY_LEN=2000`, `SPLIT_BYTES=3800`, splitter 60%, duplicate key diizinkan. Query planner memakai index hanya untuk konjungsi `AND` berisi Eq/In/range pada field ter-index; selainnya fallback full-scan.
+
 ---
 
 ## Error Handling
@@ -714,7 +829,7 @@ match db.get_by_id(999) {
 | `Serialize(String)` | Serialize/deserialize gagal, checksum mismatch |
 | `KeyError(String)` | `id` bukan angka positif, atau `id` duplikat |
 | `Schema(String)` | Doc hasil **update** melanggar skema dari `open_with_schema` (field hilang/tipe salah, atau field ekstra saat `deny_unknown_fields`) — `insert` typed tidak pernah menghasilkan ini (error compile-time) |
-| `AlreadyLocked` | (cadangan) collection dikunci process lain |
+| `AlreadyLocked` | collection dikunci process lain — proses kedua membuka path yang sama mendapat ini (kecuali `lock: false`) |
 
 Semua variant mengimplementasikan `Display` dan `std::error::Error`, plus `From<std::io::Error>` dan `From<velox::VeloxError>`.
 
@@ -722,11 +837,11 @@ Semua variant mengimplementasikan `Display` dan `std::error::Error`, plus `From<
 
 ## Batasan & Catatan Desain
 
-1. **Satu record per page** — JSON document (setelah encoding) harus muat di page 4096 byte (~4083 byte data). Dokumen lebih besar belum didukung; record kecil dikemas **banyak record per page** (slot-page, V2).
+1. **Satu record per page** — JSON document (setelah encoding) harus muat di page 4096 byte (~4083 byte data). Dokumen lebih besar belum didukung; record kecil dikemas **banyak record per page** (slot-page).
 2. **Delete tidak langsung reclaim** — `delete_*` menghapus key dari tree, menurunkan `doc_count`, dan **menandai record page sebagai deleted**; file fisik tetap besar sampai `compact()` dijalankan (compact membuang record deleted).
 3. **Update & delete by filter full-scan** — `update_by_filter`/`delete_by_filter` memindai semua page (O(pages)). Belum ada secondary index.
 4. **Query full-scan** — `QueryHandle::collect()` memindai semua page lalu memfilter di memori. Index B+Tree saat ini hanya untuk `get_by_id`/validasi duplikat.
-5. **Single-process** — varian `AlreadyLocked` ada, tetapi lock lintas-process belum aktif. Jangan buka `.kitmap` yang sama dari dua proses sekaligus.
+5. **Cross-process lock aktif (default)** — `open`/`open_with_schema`/`open_opt` membuat sidecar `{path}.kitlock` dan menguncinya eksklusif; proses kedua yang membuka path yang sama mendapat `AlreadyLocked` (lock dilepas otomatis saat handle ditutup/`Drop`). Gunakan `KitmapOptions { lock: false }` hanya bila aplikasi mengelola konkurensi antar-prosesnya sendiri.
 6. **Penulisan diserialisasi** — semua mutasi (`insert`/`insert_fast`/`update_*`/`delete_*`/`flush`/`compact`) mengambil **write guard eksklusif** pada `lifecycle` lock; pembacaan (`get_by_id`, `count`, `query().collect()`) mengambil read guard dan bisa berjalan **konkuren**. Alasannya B+Tree dan header adalah shared state — dua mutasi bersamaan akan merusak indeks dan header, dan dua penulis di page yang sama akan kehilangan update. Storage sekarang **pwrite in-place per page** (O(page), bukan O(seluruh file)), jadi serialisasi murah. Jadi: banyak pembaca ✓, satu penulis pada satu waktu.
 7. **Cek duplikat id atomik** — `BTree::insert` menolak key yang sudah ada (dijalankan di bawah tree write lock), sehingga dua thread yang insert `id` sama tidak bisa lolos keduanya; tepat satu yang sukses.
 8. **Auto-id tidak berurutan** — id otomatis berasal dari hash UUID, jadi tidak berurutan (bukan increment). Berikan `"id"` sendiri bila butuh urutan.
@@ -736,6 +851,8 @@ Semua variant mengimplementasikan `Display` dan `std::error::Error`, plus `From<
 12. **Fingerprint schema = `type_name::<T>()`** — mengubah bentuk struct tanpa ganti nama tipe tidak mengubah fingerprint. **Ganti nama tipe** (atau hapus file) untuk memaksa migrasi file lama. Field ekstra ditolak hanya jika struct memakai `#[serde(deny_unknown_fields)]` — tanpa itu, doc dengan field tambahan tetap dianggap valid.
 13. **`open_with_schema` scan saat mismatch** — hanya saat fingerprint berbeda atau file legacy (tanpa skema) database diskas untuk mengecek konformitas; bila semua doc sesuai, fingerprint diadopsi dan file dibiarkan (data aman).
 14. **Auto-recreate saat file dihapus di runtime** — bila file `.kitmap` dihapus saat server berjalan, operasi berikutnya yang menyentuh disk (tulis/flush/baca page yang tidak ter-cache) otomatis membuat ulang file di **path yang sama** (nama & lokasi dari `open`) dengan mematerialisasi state RAM (header + page cache); data di RAM tidak di-reset dan operasi tidak gagal. Operasi read yang semuanya ter-cache tetap berhasil tanpa menulis file. **Batasan:** karena halaman dimuat lazy, recreate hanya menyimpan page yang pernah dimuat ke cache pada sesi ini; page dari sesi lama yang belum pernah dibaca akan ditulis sebagai page kosong — data tersebut bisa hilang. Agar aman, panggil `query().collect()` (atau `scan()`) sekali di awal sesi untuk mengisi cache penuh sebelum ada risiko file dihapus.
+15. **Blok cold terkompresi di-cache di RAM** — `block_index` menyimpan payload terkompresi semua blok cold di memori (dibangun saat `open`), jadi baca data lama tidak butuh I/O, tetapi memori berbanding lurus dengan ukuran data di cold region. Kompresi default **zstd level 3** (`KIND_ZSTD`); blok dari file V3 lama ber-kind `KIND_SNAPPY` tetap terbaca otomatis.
+16. **File V2 tidak lagi didukung** — `VERSION` sekarang 3. Buka file `.kitmap` versi 1/2 → error `InvalidFormat`; file di-rename jadi `{path}.old` dan file baru kosong dibuat (data lama tidak dimigrasi).
 
 ---
 
@@ -762,8 +879,10 @@ Semua variant mengimplementasikan `Display` dan `std::error::Error`, plus `From<
 |--------|-----------|------------|
 | `create` | `fn create(path: impl AsRef<Path>) -> KitmapResult<PathBuf>` | Buat file `.kitmap` kosong valid **tanpa membuka** (handle ditutup); ekstensi `.kitmap` otomatis; **overwrite** bila sudah ada; return path final |
 | `create_with_schema` | `fn create_with_schema<T>(path) -> KitmapResult<PathBuf>` | Sama seperti `create`, tapi `schema_fingerprint` dari `T` tersimpan → `open_with_schema` nanti fast path |
+| `create_opt` / `create_with_schema_opt` | `fn create_opt(path, options: KitmapOptions) -> KitmapResult<PathBuf>` | Varian create dengan opsi — field `options.indexes` di-pre-register sebagai index kosong di catalog saat file dibuat |
 | `open` | `fn open(path: impl AsRef<Path>) -> KitmapResult<Self>` | Buka/buat file `.kitmap` (free-form); ekstensi `.kitmap` otomatis ditambahkan |
 | `open_with_schema` | `fn open_with_schema<T>(path) -> KitmapResult<Self>` | Buka → `Kitmap<T>`; `insert(T)` typed (error compile-time); update patch `Value` divalidasi runtime; file tidak sesuai → `.old`; ekstensi `.kitmap` otomatis |
+| `open_opt` | `fn open_opt(path, options: KitmapOptions) -> KitmapResult<Self>` | Buka dengan opsi: `cache_limit_bytes` (bounded RAM cache), `lock` (cross-process lock `.kitlock`), `indexes` (build secondary index saat open) |
 | `clone_ref` | `fn clone_ref(&self) -> Self` | Handle baru, berbagi state (via `Arc`) |
 | `insert` | `fn insert(&self, doc: Value) -> KitmapResult<u64>` | Insert (durable: pwrite + fsync) → id |
 | `insert_fast` | `fn insert_fast(&self, doc: Value) -> KitmapResult<u64>` | Insert (fast: pwrite, tanpa fsync) → id |
@@ -776,9 +895,13 @@ Semua variant mengimplementasikan `Display` dan `std::error::Error`, plus `From<
 | `delete` | `fn delete(&self) -> DeleteHandle<'_>` | Builder delete: `.which().run()` |
 | `query` | `fn query(&self) -> QueryHandle<'_>` | Mulai query chaining |
 | `count` | `fn count(&self) -> u64` | Jumlah document aktif |
+| `info` | `fn info(&self) -> KitmapResult<StoreInfo>` | Info lengkap: header V3, ukuran file, index aktif, opsi buka |
 | `compact` | `fn compact(&self) -> KitmapResult<()>` | Reclaim ruang file |
 | `flush` | `fn flush(&self) -> KitmapResult<()>` | Paksa header ke disk |
 | `export_raw` | `fn export_raw(&self) -> KitmapResult<PathBuf>` | Dump lengkap struktur file (header, B+Tree, data pages, free list) ke JSON sejajar (`.json`), atomik |
+| `create_index` | `fn create_index(&self, field: &str) -> KitmapResult<()>` | Bangun secondary index pada field (idempoten) — percepat query Eq/In/range |
+| `drop_index` | `fn drop_index(&self, field: &str) -> KitmapResult<bool>` | Hapus secondary index → false bila field tidak ter-index |
+| `indexes` | `fn indexes(&self) -> Vec<String>` | Daftar field ter-index (terurut) |
 
 ### QueryHandle
 
@@ -822,13 +945,20 @@ Semua variant mengimplementasikan `Display` dan `std::error::Error`, plus `From<
 
 | Item | Nilai |
 |------|-------|
-| `KitmapError` | 9 variant (lihat tabel error) |
+| `KitmapError` | 10 variant (lihat tabel error) |
 | `KitmapResult<T>` | `Result<T, KitmapError>` |
 | `Document` | `{ id: u64, data: Value }` |
+| `KitmapOptions` | `{ cache_limit_bytes, lock, indexes }` + builder `with_index(field)` / `with_cache_limit_bytes(bytes)` / `with_lock(bool)` |
 | `PAGE_SIZE` | 4096 |
-| `HEADER_SIZE` | 64 |
+| `HEADER_SIZE` | 128 |
 | `FOOTER_SIZE` | 32 |
 | `MAGIC` | `KMAP` |
-| `VERSION` | 2 |
+| `VERSION` | 3 |
+| `SLACK_SIZE` | 3 MB (gap index → cold region) |
+| `INDEX_SPACE_THRESHOLD` | `256 * PAGE_SIZE` (pemicu auto-compact) |
+| `COLD_MAGIC` | `KMB1` (awal blok cold) |
+| `BLOCK_HEADER_SIZE` | 24 |
+| `KIND_SNAPPY` / `KIND_ZSTD` | 0 (file V3 lama) / 1 (default) |
+| `DEFAULT_ZSTD_LEVEL` | 3 |
 | `SLOT_SHIFT` / `SLOT_MASK` | 14 / 0x3FFF (data offset `(page << 14) \| slot`) |
 | B+Tree `MAX_KEYS` / `LEAF_MAX_KEYS` | 199 / 180 |

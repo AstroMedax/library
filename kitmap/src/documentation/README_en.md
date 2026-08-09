@@ -1,8 +1,8 @@
 # Kitmap — Complete Guide
 
-> **Version:** 0.1.0 | **Edition:** Rust 2024 | **Tests:** 91 passed (83 unit + 8 doctest) | **Dependencies:** velox, serde_json, bincode, parking_lot, uuid, crc32fast
+> **Version:** 0.1.0 | **Edition:** Rust 2024 | **Tests:** 135 passed (134 unit + 11 doctest) | **Dependencies:** velox, serde_json, bincode, parking_lot, uuid, crc32fast, snap, zstd
 
-**Kitmap** is an *embedded document store* for Rust — a single-file JSON database with the `.kitmap` extension. Store any `serde_json::Value` document, query it with MongoDB-style `json!{}` filters, and index the primary key (`id`) with an **on-disk B+Tree**. All examples below are verified against the actual test suite (see `src/`).
+**Kitmap** is an *embedded document store* for Rust — a single-file JSON database with the `.kitmap` extension. Store any `serde_json::Value` document, query it with MongoDB-style `json!{}` filters, and index the primary key (`id`) with an **on-disk B+Tree**. Other document fields can optionally be indexed (secondary index) to speed up equality/range queries. All examples below are verified against the actual test suite (see `src/`).
 
 ---
 
@@ -22,6 +22,8 @@
   - [5. Delete — `delete_by_id`, `delete_by_filter`, `delete()`](#5-delete--delete_by_id-delete_by_filter-delete)
   - [6. Query — `query()`, `which`, `sort`, `sort_desc`, `limit`, `collect`](#6-query--query-which-sort-sort_desc-limit-collect)
   - [7. Compact & Flush — `compact`, `flush`](#7-compact--flush--compact-flush)
+  - [7.1 Secondary Index — `create_index`, `drop_index`, `indexes`](#71-secondary-index--create_index-drop_index-indexes)
+  - [7.2 Store Info — `info`](#72-store-info--info)
 - [Query Language (.kitmap)](#query-language-kitmap)
   - [A. Equality — `"field": value`](#a-equality--field-value)
   - [B. Comparison Operators — `">"`, `">="`, `"<"`, `"<="`, `"!="`](#b-comparison-operators--)
@@ -31,7 +33,7 @@
   - [F. Implicit AND](#f-implicit-and)
 - [The .kitmap File Format](#the-kitmap-file-format)
 - [Internal Architecture](#internal-architecture)
-  - [Storage Layer (velox + pwrite)](#storage-layer-velox--pwrite)
+  - [Storage Layer (V3 hybrid)](#storage-layer-v3-hybrid)
   - [B+Tree Index](#btree-index)
 - [Error Handling](#error-handling)
 - [Limitations & Design Notes](#limitations--design-notes)
@@ -134,6 +136,8 @@ let adults = db.query()
 ```rust
 pub fn create(path: impl AsRef<Path>) -> KitmapResult<PathBuf>
 pub fn create_with_schema<T>(path: impl AsRef<Path>) -> KitmapResult<PathBuf>
+pub fn create_opt(path: impl AsRef<Path>, options: KitmapOptions) -> KitmapResult<PathBuf>
+pub fn create_with_schema_opt<T>(path: impl AsRef<Path>, options: KitmapOptions) -> KitmapResult<PathBuf>
 where
     T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
 ```
@@ -145,6 +149,7 @@ Behavior:
 - **Parent folders created automatically** if missing.
 - **Overwrites** — if the file already exists, its contents are replaced with a fresh empty file.
 - Returns the final `PathBuf` — the file can be opened right away via `open`.
+- The `_opt` variants (`create_opt` / `create_with_schema_opt`) accept `KitmapOptions` — fields in `options.indexes` are **pre-registered** as empty secondary indexes in the catalog, so a later `open` (with any options, even defaults) picks them up immediately.
 
 ```rust
 use kitmap::prelude::*;
@@ -450,14 +455,101 @@ db.compact().unwrap();
 db.flush().unwrap();
 ```
 
-**How `compact` works:**
-1. Scan all active documents.
-2. Write a temporary file (`.compact.<pid>.kitmap`) containing only those documents.
+**How `compact` works (format V3):**
+1. Take the exclusive `lifecycle` write guard.
+2. Write a temporary file (`.compact.<pid>.kitmap`) containing the entire RAM state (header + index pages + all cold blocks + hot slot) via `velox::write` (atomic).
 3. `rename` the temp file over the original.
-4. `Storage::reload()` — clear the page cache and re-read the header.
-5. Rebuild the `BTree` from the new `root_page_id`.
+4. `Storage::reload()` — reopen the file handle, clear caches, re-read the header.
 
-> `flush` writes the header (64B) in-place and calls `fsync` to force it to disk. Plain `insert` is already durable (fsync per page + header); `insert_fast` skips fsync, so call `flush` after a burst of fast inserts if you want them persisted.
+Besides being called manually, `compact` also runs **automatically** from `insert_with_id`: when the B+Tree index approaches the cold region (`index_space_exhausted()`, threshold `INDEX_SPACE_THRESHOLD`), an insert triggers `compact_internal()` without having to call `compact()`.
+
+> `flush` writes the header (128B) in-place and calls `fsync` to force it to disk. Plain `insert` is already durable (fsync per page + header); `insert_fast` skips fsync, so call `flush` after a burst of fast inserts if you want them persisted.
+
+### 7.1 Secondary Index — `create_index`, `drop_index`, `indexes`
+
+```rust
+pub fn create_index(&self, field: &str) -> KitmapResult<()>
+pub fn drop_index(&self, field: &str) -> KitmapResult<bool>
+pub fn indexes(&self) -> Vec<String>
+```
+
+Besides the primary B+Tree (id), you can create a **secondary index** on any document field to speed up equality (`"field": value`), membership (`"in"`), and range (`">"`, `">="`, `"<"`, `"<="`) queries:
+
+```rust
+let db = Kitmap::open("users.kitmap").unwrap();
+
+// Build an index on the "name" field (idempotent — skipped if it exists)
+db.create_index("name").unwrap();
+
+// Equality query now uses the index (no full scan)
+let ids = db.query().which(json!({"name": "budi"})).unwrap()
+    .collect_ids().unwrap();
+
+// List active indexes (sorted)
+println!("{:?}", db.indexes()); // ["name"]
+
+// Drop the index (false if the field is not indexed)
+let removed = db.drop_index("name").unwrap();
+```
+
+**Building indexes:** `create_index` builds the index from **all** existing documents in the file right away. You can also build indexes at `open` time via `KitmapOptions` (or the `with_index` builder):
+
+```rust
+let db = Kitmap::open_opt("users.kitmap", KitmapOptions {
+    indexes: vec!["name".to_string(), "city".to_string()],
+    ..Default::default()
+}).unwrap();
+
+// Equivalent with the builder (define options first, then use):
+let opts = KitmapOptions::new().with_index("name").with_index("city");
+let db = Kitmap::open_with_schema_opt::<User>("users", opts).unwrap();
+```
+
+**Indexes at `create` time:** the `create_opt` / `create_with_schema_opt` variants accept the same `KitmapOptions` — fields in `indexes` are **pre-registered** as empty indexes in the catalog when the file is created, so any later `open` (with any options) uses them right away:
+
+```rust
+// The file is born with the "name" index already registered.
+let path = Kitmap::create_with_schema_opt::<User>("data/admins",
+    KitmapOptions::new().with_index("name")).unwrap();
+let db = Kitmap::open_with_schema::<User>(path).unwrap(); // "name" index active
+```
+
+**How the index works:**
+- Each indexed field has its own **secondary B+Tree** with a **sortable** `Vec<u8>` key (null, bool, number, string — byte order follows value order), stored in a `catalog`-typed page referenced from the header (`secondary_root`). Indexes are **persistent** — reloaded automatically on `open`.
+- **Automatic maintenance**: `insert` adds entries, `delete` removes them (the doc is read before the tombstone), `update` goes through the delete+insert path, and `compact` rebuilds all indexes in the new file.
+- **Duplicate values are allowed** — the index is not a unique constraint; one value may point to many documents.
+
+**Full-scan fallback:** the index is only an *optimization* — scan results are always re-evaluated against the filter, and queries that cannot use the index (e.g. `"!="`, `"not_in"`, `"$or"`, or non-encodable array/object values) automatically **fall back to a full scan** that stays correct. So `create_index` never changes query results, it only speeds some of them up.
+
+### 7.2 Store Info — `info`
+
+```rust
+pub fn info(&self) -> KitmapResult<StoreInfo>
+```
+
+Fetch complete store info in one call — the **V3 header** contents, **file size**, active **secondary indexes**, and the **open options**. Useful for diagnostics/instrumentation. Returns the `StoreInfo` struct (`serde::Serialize` — ready to use in server responses):
+
+```rust
+let info = db.info().unwrap();
+println!("path  : {}", info.path);              // "data/users.kitmap"
+println!("bytes : {}", info.file_size);         // size on disk
+println!("docs  : {}", info.header.doc_count);  // active document count
+println!("index : {:?}", info.indexes.iter().map(|i| &i.field).collect::<Vec<_>>());
+// → ["name"]
+```
+
+`StoreInfo` fields:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `path` | `String` | `.kitmap` file path (with extension) |
+| `file_size` | `u64` | Size of the file on disk (bytes) |
+| `header` | `HeaderInfo` | All V3 header fields (see below) |
+| `indexes` | `Vec<IndexInfo>` | Active indexes: `{ field, root_page_id }`, sorted by field |
+| `cache_limit_bytes` | `Option<usize>` | RAM cache limit from open options (`None` = unbounded) |
+| `lock` | `bool` | Whether the `.kitlock` sidecar was taken on open |
+
+`HeaderInfo` holds the raw 128-byte header fields: `version`, `page_size`, `doc_count`, `root_page_id`, `free_page_id`, `next_page_id`, `schema_fingerprint`, `active_data_page`, `next_data_page_id`, `cold_start_offset`, `hot_slot_offset`, `secondary_root`. The `KitmapOptions` builder now also has `with_cache_limit_bytes(bytes)` and `with_lock(bool)` alongside `with_index(field)`.
 
 ### 8. JSON Export — `export_raw`
 
@@ -478,7 +570,7 @@ The result is not just a document array — it's a **complete dump of the file s
 {
   "format": "kitmap",
   "magic": "KMAP",
-  "version": 2,
+  "version": 3,
   "page_size": 4096,
   "file": "data/users.kitmap",
   "header": {
@@ -486,6 +578,7 @@ The result is not just a document array — it's a **complete dump of the file s
     "root_page_id": 0,
     "free_page_id": 18446744073709551615,
     "next_page_id": 2,
+    "next_data_page_id": 2,
     "schema_fingerprint": 0
   },
   "btree": {
@@ -502,9 +595,9 @@ The result is not just a document array — it's a **complete dump of the file s
 }
 ```
 
-- `header` — file metadata: `doc_count`, `root_page_id`, `free_page_id` (free-list head; `u64::MAX` = empty), `next_page_id`, `schema_fingerprint`.
+- `header` — file metadata: `doc_count`, `root_page_id`, `free_page_id` (free-list head; `u64::MAX` = empty), `next_page_id`, `next_data_page_id`, `schema_fingerprint`.
 - `btree.pages` — every B+Tree node: internal (`keys` + `children`), leaf (`keys` + `data_offsets` + `next_leaf`). `data_offsets` = `(page_id << 14) | slot`.
-- `data_pages` — document records per **slot** inside a slot-page (`page_id`, `slot`, `id`, `deleted`, `doc`). Multiple records share one page. Deleted documents are **still exported** with `deleted: true`.
+- `data_pages` — document records per **slot** inside a data page (`page_id`, `slot`, `id`, `deleted`, `doc`). Multiple records share one page. The active data page (hot slot) and already-sealed cold blocks are read via `read_data_page`; `page_id` here is the `data_id`. Deleted documents are **still exported** with `deleted: true`.
 - `free_list` — reclaimed pages (can be claimed again by an insert).
 - Written **atomically** (`velox::write`) — the file can't be corrupted by a crash mid-write.
 - Returns the `PathBuf` of the written JSON file.
@@ -590,31 +683,53 @@ Matches ali (name), citra (age 35), etc. `$or` must be an array of filter object
 ## The .kitmap File Format
 
 ```
-[Header 64B]   magic "KMAP", version(2), page_size, doc_count, root_page_id,
-               free_page_id, next_page_id, schema_fingerprint, active_page
-[Page 0]       root leaf page (B+Tree)
-[Page 1..N]    data pages (slot-pages holding many doc records) + internal node pages (B+Tree)
-[Free List]    pages marked free (8-byte pointer stored inside each page)
-[Footer 32B]   page_count + checksum
+[Header 128B]  magic "KMAP", version(3), page_size, doc_count, root_page_id,
+               free_page_id, next_page_id, schema_fingerprint, active_data_page,
+               next_data_page_id, cold_start_offset, hot_slot_offset
+[Index Region] fixed 4KB B+Tree pages (root at page 0) — pwrite in-place
+[Slack Reserve] ~3MB gap — index growth room before auto-compact
+[Cold Region]  variable-length compressed data blocks:
+               [magic "KMB1"][data_id][len][kind][crc32][zstd payload]
+[Hot Slot]     one active data page (4KB, uncompressed) at the end of file
 ```
 
-### Header (64 bytes)
+### Header (128 bytes)
 
 | Offset | Size | Field |
 |--------|------|-------|
 | 0 | 4 | magic `KMAP` |
-| 4 | 4 | `version` (2) |
+| 4 | 4 | `version` (3) |
 | 8 | 4 | `page_size` (4096) |
 | 12 | 8 | `doc_count` |
 | 20 | 8 | `root_page_id` |
 | 28 | 8 | `free_page_id` (free-list head; `u64::MAX` = null) |
-| 36 | 8 | `next_page_id` (starts at 1 since page 0 = root) |
+| 36 | 8 | `next_page_id` (next index page; page 0 = root) |
 | 44 | 8 | `schema_fingerprint` (`0` = schema-less / legacy; hash of `type_name::<T>()` when opened with `open_with_schema`) |
-| 52 | 8 | `active_page` — active data page for record appends (V2) |
+| 52 | 8 | `active_data_page` — active data page (hot slot); `0` = none yet |
+| 60 | 8 | `next_data_page_id` — next data page (used as the cold block's `data_id`) |
+| 68 | 8 | `cold_start_offset` — byte offset where the cold region starts (`HEADER_SIZE + SLACK_SIZE`) |
+| 76 | 8 | `hot_slot_offset` — byte offset of the hot slot (right at the end of the cold region) |
+| 84 | 44 | reserved |
 
-`PageId::offset()` = `64 + page_id * 4096`.
+`PageId::offset()` = `128 + page_id * 4096`.
 
-### Document Record & Slot-Page (V2 — many records per page)
+### Cold Region — compressed data blocks (V3)
+
+Data pages that are **full (sealed)** are **zstd-compressed (level 3)** and appended as variable-length blocks:
+
+```
+[magic "KMB1": 4][data_id: u64][len: u32][kind: u32][crc32: u32][zstd payload]
+```
+
+- `data_id` = `next_data_page_id` at write time — this becomes that data page's `page_id`.
+- `kind` = the compression algorithm: `KIND_ZSTD` (1, default since T-033 — much better ratio for repetitive text, decompression stays very fast) or `KIND_SNAPPY` (0) for blocks from older V3 files.
+- `crc32` = `crc32fast` of the compressed payload — validated on decode (mismatch → error).
+- Blocks are appended at `cold_end` (end of the cold region). On `open`, the cold region is scanned via `velox::map` to build the `block_index` (RAM cache) → old blocks are read **without I/O**.
+- The hot slot (active data page, uncompressed) always sits at the very end of the file (`hot_slot_offset`); when full it is `seal`ed and becomes a new cold block, and a fresh hot slot is allocated after it.
+
+### Document Record & Slot-Page (many records per page)
+
+The internal layout of **one data page** — used for the hot slot and the cold block payload alike:
 
 ```
 [low: u32][high: u32]  [slot_0..slot_n: u32]  [record_n...record_0 (bottom-up)]
@@ -631,32 +746,30 @@ Matches ali (name), citra (age 35), etc. `$or` must be an array of filter object
 - `data_offset` in the B+Tree = `(page_id << 14) | slot` (max 2^18 pages ≈ 1 GB file, 16,384 slots/page).
 - Update = tombstone old record + append new record on the same page (no new page allocation).
 
-### Footer (32 bytes)
-
-```
-[page_count: u64][checksum: u32]
-```
-
 ---
 
 ## Internal Architecture
 
-### Storage Layer (velox + pwrite)
+### Storage Layer (V3 hybrid)
 
 `Storage` (src/storage.rs) keeps a **persistent file handle** and writes only the bytes that changed:
 
 | Operation | API | Behavior |
 |-----------|-----|----------|
-| Read page | `velox::map` (mmap) | zero-copy, no syscall per read |
-| Write page | `FileExt::write_at` (pwrite in-place) | writes 4 KB at the page offset, extends file if needed |
-| Header | `FileExt::write_at` at offset 0 | writes 64 B header in-place |
+| Read index page | `velox::map` (mmap) | zero-copy, no syscall per read |
+| Write index page | `FileExt::write_at` (pwrite in-place) | writes 4 KB at offset `128 + page_id*4096`, extends file if needed |
+| Header | `FileExt::write_at` at offset 0 | writes 128 B header in-place |
+| Write data | `append_hot` → `seal_hot` → `append_cold_block` | 4KB uncompressed hot slot in RAM + pwrite at EOF; when full → zstd-compress + append a cold block |
+| Read data | `read_data_page` | hot from RAM; cold from the **raw-page cache** (zstd decompress + crc **once** on cache miss), then direct clone |
 | fsync | `File::sync_data` | durable mode only (`insert`, not `insert_fast`) |
 
 Additional features:
-- **Page cache** (`page_cache: RwLock<Vec<Option<Vec<u8>>>>`) — a page is read via mmap once, then cached in memory.
-- **Allocator** — `allocate_page()` uses `next_page_id` from the header.
+- **Block index** (`block_index: RwLock<Vec<Option<Vec<u8>>>>`) — directory of cold blocks (offset+len) in RAM; built at `open` by scanning the cold region (`load_state` via `velox::map`). The **cache** (`Cache`) stores **decoded raw pages**, not compressed blocks — repeated reads never re-decompress. Also used by auto-recreate when the file is missing (compressed blocks re-encoded from the cache).
+- **Hot slot** (`hot_slot: RwLock<Vec<u8>>`) — active 4KB uncompressed data page; new records are appended here then pwritten at `hot_slot_offset`.
+- **Slack Reserve** — `SLACK_SIZE` (3MB) gap between the index region and the cold region as index growth room; when the index approaches the cold region (`index_space_exhausted()`), an insert triggers **auto-compact** (`compact_internal`).
+- **Allocator** — `allocate_page()` uses `next_page_id` from the header (index pages); data pages use `next_data_page_id`.
 - **Free-list** — `free_page()` stores the `next_free` pointer in the page's first 8 bytes.
-- **Reload** — `reload()` for compact: reopens the file handle (the path was replaced by `rename`), clears the cache, re-reads the header. The handle is opened with share-mode `DELETE` (Windows) so `rename` can replace the file while it is open.
+- **Reload** — `reload()` for compact: reopens the file handle (the path was replaced by `rename`), clears caches, re-reads the header. The handle is opened with share-mode `DELETE` (Windows) so `rename` can replace the file while it is open.
 
 ### B+Tree Index
 
@@ -687,6 +800,8 @@ Additional features:
 - **Delete** — removes the key and its `data_offsets` entry from the leaf node. No rebalance/underflow; space is reclaimed by `compact`.
 - **Range scan** — descends to the first relevant leaf, then follows the `next_leaf` chain.
 
+**Secondary index (optional):** every indexed field (see §7.1) has its own **secondary B+Tree** in the `sindex.rs` module — internal node type 4 / leaf type 3, key is a **sortable** `Vec<u8>` (kind null/bool/number/string; `sortable_f64` xors the exponent bits so byte order matches value order), value is the `data_offset` u32 from the primary B+Tree. The root index is registered in a `catalog`-typed page and referenced from the header (reserved `secondary_root`). Parameters: `MAX_KEY_LEN=2000`, `SPLIT_BYTES=3800`, 60% splitter, duplicate keys allowed. The query planner only uses the index for `AND` conjunctions containing Eq/In/range on indexed fields; anything else falls back to a full scan.
+
 ---
 
 ## Error Handling
@@ -714,7 +829,7 @@ match db.get_by_id(999) {
 | `Serialize(String)` | Serialize/deserialize failure, checksum mismatch |
 | `KeyError(String)` | `id` is not a positive number, or `id` is a duplicate |
 | `Schema(String)` | A document produced by **update** violates the schema from `open_with_schema` (missing field / wrong type, or extra field with `deny_unknown_fields`) — typed `insert` never yields this (compile-time error) |
-| `AlreadyLocked` | (reserved) collection locked by another process |
+| `AlreadyLocked` | collection locked by another process — a second process opening the same path gets this (unless `lock: false`) |
 
 All variants implement `Display` and `std::error::Error`, plus `From<std::io::Error>` and `From<velox::VeloxError>`.
 
@@ -722,11 +837,11 @@ All variants implement `Display` and `std::error::Error`, plus `From<std::io::Er
 
 ## Limitations & Design Notes
 
-1. **One record per page** — a JSON document (after encoding) must fit in a 4096-byte page (≈4083 bytes of data). Larger documents are not yet supported; small records are packed **many records per page** (slot-page, V2).
+1. **One record per page** — a JSON document (after encoding) must fit in a 4096-byte page (≈4083 bytes of data). Larger documents are not yet supported; small records are packed **many records per page** (slot-page).
 2. **Delete does not reclaim immediately** — `delete_*` removes the key from the tree, decrements `doc_count`, and **marks the record page deleted**; the file stays large until `compact()` runs (compact drops deleted records).
 3. **Update/delete by filter are full scans** — `update_by_filter`/`delete_by_filter` scan all pages (O(pages)). No secondary index yet.
 4. **Query is a full scan** — `QueryHandle::collect()` scans all pages and filters in memory. The B+Tree index is currently used only for `get_by_id` and duplicate checks.
-5. **Single-process** — the `AlreadyLocked` variant exists, but cross-process locking is not yet active. Do not open the same `.kitmap` from two processes at once.
+5. **Cross-process locking active (default)** — `open`/`open_with_schema`/`open_opt` create the `{path}.kitlock` sidecar and lock it exclusively; a second process opening the same path gets `AlreadyLocked` (the lock is released automatically when the handle is closed/on `Drop`). Use `KitmapOptions { lock: false }` only if your application manages cross-process concurrency itself.
 6. **Writes are serialized** — every mutation (`insert`/`insert_fast`/`update_*`/`delete_*`/`flush`/`compact`) takes an **exclusive write guard** on a `lifecycle` lock; reads (`get_by_id`, `count`, `query().collect()`) take a read guard and run **concurrently**. Reason: the B+Tree and the header are shared state — two concurrent mutations would corrupt the index and the header, and two writers to the same page would lose updates. Storage is **pwrite in-place per page** (O(page), not O(whole file)), so serializing is cheap. So: many readers ✓, one writer at a time.
 7. **Duplicate-id check is atomic** — `BTree::insert` rejects existing keys (it runs under the tree write lock), so two threads inserting the same `id` cannot both succeed; exactly one wins.
 8. **Auto-ids are not sequential** — automatic ids come from a UUID hash, so they are unordered (not incremented). Provide your own `"id"` when ordering matters.
@@ -736,6 +851,8 @@ All variants implement `Display` and `std::error::Error`, plus `From<std::io::Er
 12. **Schema fingerprint = `type_name::<T>()`** — changing the struct shape without renaming the type does not change the fingerprint. **Rename the type** (or delete the file) to force a migration of an old file. Extra fields are rejected only when the struct uses `#[serde(deny_unknown_fields)]` — without it, docs with extra fields are still valid.
 13. **`open_with_schema` scans only on mismatch** — only when the fingerprint differs or the file is legacy (schema-less) are docs scanned for conformance; if all conform, the fingerprint is adopted and the file is left as-is (data is safe).
 14. **Auto-recreate when the file is deleted at runtime** — if the `.kitmap` file is deleted while the server is running, the next operation that touches disk (write/flush/read of a non-cached page) automatically recreates the file at the **same path** (name & location from `open`) by materializing RAM state (header + page cache); in-RAM data is not reset and the operation does not fail. Reads that hit the cache only succeed without writing a file. **Limitation:** because pages are loaded lazily, the recreate only persists pages that were loaded into the cache during this session; pages from an older session that were never read are written as empty pages — that data may be lost. To stay safe, call `query().collect()` (or `scan()`) once at the start of the session to fully populate the cache before there is any risk of the file being deleted.
+15. **Compressed cold blocks are cached in RAM** — `block_index` keeps the compressed payload of every cold block in memory (built at `open`), so old data reads need no I/O, but memory grows with the amount of data in the cold region. The default compression is **zstd level 3** (`KIND_ZSTD`); blocks from older V3 files with kind `KIND_SNAPPY` are still decoded automatically.
+16. **V2 files are no longer supported** — `VERSION` is now 3. Opening a v1/v2 `.kitmap` file → `InvalidFormat` error; the file is renamed to `{path}.old` and a new empty file is created (old data is not migrated).
 
 ---
 
@@ -762,8 +879,10 @@ All variants implement `Display` and `std::error::Error`, plus `From<std::io::Er
 |--------|-----------|-------|
 | `create` | `fn create(path: impl AsRef<Path>) -> KitmapResult<PathBuf>` | Create a valid empty `.kitmap` file **without opening it** (handle closed); `.kitmap` extension auto-added; **overwrites** existing files; returns the final path |
 | `create_with_schema` | `fn create_with_schema<T>(path) -> KitmapResult<PathBuf>` | Same as `create`, but stores `T`'s schema fingerprint → later `open_with_schema` takes the fast path |
+| `create_opt` / `create_with_schema_opt` | `fn create_opt(path, options: KitmapOptions) -> KitmapResult<PathBuf>` | Create variants with options — fields in `options.indexes` are pre-registered as empty indexes in the catalog at file creation |
 | `open` | `fn open(path: impl AsRef<Path>) -> KitmapResult<Self>` | Open/create a `.kitmap` file (free-form); `.kitmap` extension auto-added |
 | `open_with_schema` | `fn open_with_schema<T>(path) -> KitmapResult<Self>` | Open → `Kitmap<T>`; `insert(T)` is typed (compile-time errors); `Value` update patches validated at runtime; non-conforming file → `.old`; `.kitmap` extension auto-added |
+| `open_opt` | `fn open_opt(path, options: KitmapOptions) -> KitmapResult<Self>` | Open with options: `cache_limit_bytes` (bounded RAM cache), `lock` (cross-process `.kitlock`), `indexes` (build secondary indexes at open) |
 | `clone_ref` | `fn clone_ref(&self) -> Self` | New handle, shared state (via `Arc`) |
 | `insert` | `fn insert(&self, doc: Value) -> KitmapResult<u64>` | Insert (durable: pwrite + fsync) → id |
 | `insert_fast` | `fn insert_fast(&self, doc: Value) -> KitmapResult<u64>` | Insert (fast: pwrite, no fsync) → id |
@@ -776,9 +895,13 @@ All variants implement `Display` and `std::error::Error`, plus `From<std::io::Er
 | `delete` | `fn delete(&self) -> DeleteHandle<'_>` | Delete builder: `.which().run()` |
 | `query` | `fn query(&self) -> QueryHandle<'_>` | Start query chaining |
 | `count` | `fn count(&self) -> u64` | Active document count |
+| `info` | `fn info(&self) -> KitmapResult<StoreInfo>` | Full info: V3 header, file size, active indexes, open options |
 | `compact` | `fn compact(&self) -> KitmapResult<()>` | Reclaim file space |
 | `flush` | `fn flush(&self) -> KitmapResult<()>` | Force header to disk |
 | `export_raw` | `fn export_raw(&self) -> KitmapResult<PathBuf>` | Full structural dump (header, B+Tree, data pages, free list) to JSON next to the `.kitmap` (`.json`), atomic |
+| `create_index` | `fn create_index(&self, field: &str) -> KitmapResult<()>` | Build a secondary index on a field (idempotent) — speeds up Eq/In/range queries |
+| `drop_index` | `fn drop_index(&self, field: &str) -> KitmapResult<bool>` | Drop a secondary index → false if the field is not indexed |
+| `indexes` | `fn indexes(&self) -> Vec<String>` | List indexed fields (sorted) |
 
 ### QueryHandle
 
@@ -822,13 +945,20 @@ All variants implement `Display` and `std::error::Error`, plus `From<std::io::Er
 
 | Item | Value |
 |------|-------|
-| `KitmapError` | 9 variants (see error table) |
+| `KitmapError` | 10 variants (see error table) |
 | `KitmapResult<T>` | `Result<T, KitmapError>` |
 | `Document` | `{ id: u64, data: Value }` |
+| `KitmapOptions` | `{ cache_limit_bytes, lock, indexes }` + builder `with_index(field)` / `with_cache_limit_bytes(bytes)` / `with_lock(bool)` |
 | `PAGE_SIZE` | 4096 |
-| `HEADER_SIZE` | 64 |
+| `HEADER_SIZE` | 128 |
 | `FOOTER_SIZE` | 32 |
 | `MAGIC` | `KMAP` |
-| `VERSION` | 2 |
+| `VERSION` | 3 |
+| `SLACK_SIZE` | 3 MB (index → cold region gap) |
+| `INDEX_SPACE_THRESHOLD` | `256 * PAGE_SIZE` (auto-compact trigger) |
+| `COLD_MAGIC` | `KMB1` (cold block start) |
+| `BLOCK_HEADER_SIZE` | 24 |
+| `KIND_SNAPPY` / `KIND_ZSTD` | 0 (older V3 files) / 1 (default) |
+| `DEFAULT_ZSTD_LEVEL` | 3 |
 | `SLOT_SHIFT` / `SLOT_MASK` | 14 / 0x3FFF (data offset `(page << 14) \| slot`) |
 | B+Tree `MAX_KEYS` / `LEAF_MAX_KEYS` | 199 / 180 |

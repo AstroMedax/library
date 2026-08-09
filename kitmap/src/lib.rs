@@ -88,12 +88,16 @@ pub mod btree;
 pub mod error;
 pub mod format;
 pub mod query;
+mod sindex;
 pub mod storage;
 
-pub use api::{DeleteHandle, Kitmap, UpdateHandle};
+pub use api::{DeleteHandle, HeaderInfo, IndexInfo, Kitmap, KitmapOptions, StoreInfo, UpdateHandle};
 pub use error::{KitmapError, KitmapResult};
 pub use query::QueryBuilder;
 
 pub mod prelude {
-    pub use crate::{DeleteHandle, Kitmap, KitmapError, KitmapResult, QueryBuilder, UpdateHandle};
+    pub use crate::{
+        DeleteHandle, HeaderInfo, IndexInfo, Kitmap, KitmapError, KitmapOptions, KitmapResult,
+        QueryBuilder, StoreInfo, UpdateHandle,
+    };
 }

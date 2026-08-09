@@ -1,6 +1,6 @@
 # 📚 Library Workspace — octopus
 
-> Cargo workspace dengan **10 library crate**. Total ~207+ test (elephant) + ~110 test (extcp) + ~85 test (compux) + ~436 test (shift) + ~62 test (cos) + ~50 test (owl) + 118+1 test (velox) + 83+8 test (kitmap) + 15+5 test (ttime) = **1160+ test**.
+> Cargo workspace dengan **10 library crate**. Total ~207+ test (elephant) + ~110 test (extcp) + ~85 test (compux) + ~436 test (shift) + ~62 test (cos) + ~50 test (owl) + 118+1 test (velox) + 134+1 test (kitmap) + 15+5 test (ttime) = **1217+ test**.
 
 ---
 
@@ -517,20 +517,21 @@ Benchmark: `cargo run -p velox --example bench_async [concurrency] [ops]` · `ca
 
 ## 9. kitmap — Embedded Document Store (.kitmap)
 
-**Package:** `kitmap` | **File:** `library/kitmap/src/` | **Tests:** 83 unit + 8 doctest
+**Package:** `kitmap` | **File:** `library/kitmap/src/` | **Tests:** 134 unit + 1 ignored + 11 doctest
 
-Embedded document store single-file untuk JSON documents — query pakai `json!{}` macro (serupa MongoDB). Baca via velox mmap (`velox::read`/`map` + page_cache), tulis via **pwrite in-place per page** (`FileExt::write_at`, handle file persisten; fsync opsional pada mode durable). Target 1GB, single-process, `parking_lot::RwLock` per collection. **Schema opsional**: `open_with_schema<T>` membuat semua API write mengikuti struct `T`; file tidak sesuai otomatis dimigrasi ke `{path}.old`. **Auto-recreate**: bila file dihapus saat runtime, operasi berikutnya yang menyentuh disk membuat ulang file di path yang sama dari state RAM (header + page cache). *Batasan: page lazy-load, recreate hanya mempertahankan page yang ter-cache — baca `query().collect()` sekali di awal sesi agar cache penuh.*
+Embedded document store single-file untuk JSON documents — query pakai `json!{}` macro (serupa MongoDB). **Format V3 (hybrid)**: index B+Tree fixed 4KB ditulis **pwrite in-place** (`FileExt::write_at`, handle persisten, fsync opsional di mode durable); data page yang penuh di-`seal` → dikompres **zstd level 3** → di-append sebagai blok variable-length di **cold region** (`[magic "KMB1"][data_id][len][kind][crc32][zstd(payload)]`, di-cache di `block_index` RAM); blok ber-kind `KIND_SNAPPY` (file V3 lama) tetap terbaca. Satu data page aktif (hot slot 4KB uncompressed) di ujung file. Index dipisah cold region oleh **slack reserve ~3MB**; saat index mendekatinya, insert memicu **auto-compact** (`index_space_exhausted`). Target 1GB, single-process, `parking_lot::RwLock` per collection. **Schema opsional**: `open_with_schema<T>` membuat semua API write mengikuti struct `T`; file tidak sesuai otomatis dimigrasi ke `{path}.old`. **Auto-recreate**: bila file dihapus saat runtime, operasi berikutnya yang menyentuh disk membuat ulang file di path yang sama dari state RAM (header + cache). *Batasan: page lazy-load, recreate hanya mempertahankan page yang ter-cache — baca `query().collect()` sekali di awal sesi agar cache penuh.* **Bounded RAM cache** (LRU) via `KitmapOptions { cache_limit_bytes }`; **cross-process lock** sidecar `{path}.kitlock` (fs4). **Secondary index**: `create_index(field)`/`drop_index(field)`/`indexes()` + `KitmapOptions { indexes }` (builder `with_index(field)`) — index di-open-time di-build dari dokumen yang ada; pada varian create (`create_opt`/`create_with_schema_opt`) field `indexes` di-**pre-register** sebagai index kosong di catalog sejak file dibuat. B+Tree sekunder persisten dengan key `Vec<u8>` sortable (Eq/In/range dipercepat; query lain fallback full-scan yang tetap benar). **Info store**: `info()` → `StoreInfo` (Serialize): semua field header V3 (`HeaderInfo`), ukuran file, daftar index aktif (`IndexInfo`), dan opsi buka (cache/lock).
 
 ### Modul
 
 | Modul | Fitur |
 |-------|-------|
 | `error.rs` | `KitmapError` (10 variant, termasuk `Schema`), `KitmapResult<T>`, `From<std::io::Error>` + `From<VeloxError>` |
-| `format.rs` | `Header` (magic `KMAP`, 64B, termasuk `schema_fingerprint` byte 44..52), `DocRecord` (id/deleted/json_bytes/checksum), `Footer` (32B), `PageId`, `PAGE_SIZE=4096` |
-| `storage.rs` | `Storage::open` (buat baru bila belum ada + root page), page_cache (`RwLock<Vec<Option<Vec<u8>>>>`), `allocate_page`, `read_page`, `write_page_buffered`/`write_page_fast` (pwrite in-place, fsync bila buffered), `mark_deleted`, `flush_header`, `reload` (compact, reopen handle), **auto-recreate** (file hilang saat runtime → dibuat ulang otomatis dari state RAM di path yang sama, tanpa reset data), free-list |
+| `format.rs` | `Header` (magic `KMAP`, **128B** V3: `doc_count`, `root_page_id`, `free_page_id`, `next_page_id`, `schema_fingerprint` byte 44..52, `active_data_page`, `next_data_page_id`, `cold_start_offset`, `hot_slot_offset`), `ColdBlockMeta` (`COLD_MAGIC "KMB1"`, `BLOCK_HEADER_SIZE=24`, `KIND_SNAPPY=0` legacy, `KIND_ZSTD=1` default, `DEFAULT_ZSTD_LEVEL=3`) + `encode_cold_block`/`decode_cold_block` (zstd default / snappy legacy + crc32), `DocRecord` (id/deleted/json_bytes/checksum), `PageId`, `PAGE_SIZE=4096`, `SLACK_SIZE=3MB`, `INDEX_SPACE_THRESHOLD` |
+| `storage.rs` | `Storage::open` (buat baru bila belum ada + root page), **V3 hybrid**: `block_index` (direktori blok cold offset+len; **cache menyimpan page mentah hasil dekompres** — dekompres zstd + crc hanya saat cache-miss), `hot_slot` (page data aktif 4KB uncompressed), `append_hot`/`seal_hot`/`append_cold_block` (kompresi zstd), `read_data_page` (hot dari RAM / cold via cache page mentah), `index_space_exhausted` (pemicu auto-compact), `allocate_page` (index), `read_page`/`write_page_buffered`/`write_page_fast` (pwrite in-place, fsync bila buffered), `mark_record_deleted`, `flush_header`, `reload` (compact, reopen handle), **auto-recreate** (file hilang saat runtime → dibuat ulang otomatis dari state RAM di path yang sama, tanpa reset data), **bounded cache LRU** (`StorageOptions { cache_limit_bytes }`, lazy load + eviction byte-based), **cross-process lock** (`{path}.kitlock` via `fs4`, `lock: bool`), free-list |
 | `btree.rs` | `BTree` — B+Tree on-disk untuk primary key: `insert` (split otomatis), `search`, `range_scan`, `delete` (hapus key + tandai record deleted); internal = separator keys + child pages, leaf = keys + doc offsets + `next_leaf` chain |
-| `query.rs` | `parse_where(json!{})` → `Filter` AST: equality, operator objek (`>`, `<`, `>=`, `<=`, `!=`, `in`, `not_in`), `$or`; nested field `"address.city"`; `QueryBuilder` (`which/sort/sort_desc/limit/matches`) |
-| `api.rs` | `Kitmap` (open/open_with_schema/clone_ref/insert/insert_fast/get_by_id/update_by_id/update_by_filter/update/delete_by_id/delete_by_filter/delete/query/count/compact/flush), `QueryHandle`, `UpdateHandle`, `DeleteHandle`, `Document` |
+| `sindex.rs` | `SIndex` — B+Tree sekunder persisten (secondary index): key `Vec<u8>` **sortable** (`encode_key` kind null/bool/num/str + `sortable_f64`), leaf/internal split (SPLIT_BYTES), `range` (persis/prefiks/rentang, dedup), **catalog page type 2** (`catalog_all/fields/map/set/remove`, root di header `secondary_root` 84..92), zero-page = leaf kosong |
+| `query.rs` | `parse_where(json!{})` → `Filter` AST: equality, operator objek (`>`, `<`, `>=`, `<=`, `!=`, `in`, `not_in`), `$or`; nested field `"address.city"`; `QueryBuilder` (`which/sort/sort_desc/limit/matches`); **query planner secondary index** `candidate_offsets` (Eq/In/range pada konjungsi AND memakai index; Or/Ne/NotIn/non-encodable → fallback full-scan) |
+| `api.rs` | `Kitmap` (open/open_opt/open_with_schema/create/create_with_schema/**create_opt**/**create_with_schema_opt**/clone_ref/insert/insert_fast/get_by_id/update_by_id/update_by_filter/update/delete_by_id/delete_by_filter/delete/query/count/**info**/compact/flush/**create_index**/**drop_index**/**indexes**), `KitmapOptions` (cache_limit_bytes/lock/indexes + builder `with_index(field)`/`with_cache_limit_bytes(bytes)`/`with_lock(bool)`), `StoreInfo`/`HeaderInfo`/`IndexInfo` (hasil `info()` — header V3 + ukuran file + index aktif + opsi buka, `Serialize`), `QueryHandle`, `UpdateHandle`, `DeleteHandle`, `Document` |
 
 ### Pemakaian
 
@@ -554,7 +555,8 @@ let users = db.query()
 - **Root page** (empty leaf) ditulis saat file baru dibuat (`next_page_id` mulai dari 1) — `search` pertama di insert (cek duplicate) tidak boleh gagal baca page 0.
 - **Separator key internal = key dokumen nyata** → `search` exact-match separator turun ke `children[idx+1]`.
 - **Delete leaf** menghapus `keys[idx]` DAN `data_offsets[idx]` bersamaan.
-- **Compact**: tulis file baru → rename → `Storage::reload()` (clear cache + re-read header) + rebuild `BTree` dari root baru.
+- **Compact**: tulis file baru (state RAM: header + index + blok cold + hot slot) → rename → `Storage::reload()` (clear cache + re-read header); juga dipicu **otomatis** saat index mendekati cold region (`index_space_exhausted`).
+- **Secondary index**: B+Tree sekunder persisten per field ter-index — key `Vec<u8>` sortable, duplicate key diizinkan; maintenance otomatis di insert/delete/compact; query planner memakai index hanya utk Eq/In/range pada konjungsi `AND`, selainnya fallback full-scan (hasil tetap benar).
 
 ### Dokumentasi Lengkap
 

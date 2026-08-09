@@ -1,6 +1,6 @@
 # 📚 Library Workspace — octopus
 
-> Cargo workspace with **10 library crates**. Total ~207+ tests (elephant) + ~110 tests (extcp) + ~85 tests (compux) + ~436 tests (shift) + ~62 tests (cos) + ~50 tests (owl) + 118+1 tests (velox) + 83+8 tests (kitmap) + 15+5 tests (ttime) = **1160+ tests**.
+> Cargo workspace with **10 library crates**. Total ~207+ tests (elephant) + ~110 tests (extcp) + ~85 tests (compux) + ~436 tests (shift) + ~62 tests (cos) + ~50 tests (owl) + 118+1 tests (velox) + 134+1 tests (kitmap) + 15+5 tests (ttime) = **1217+ tests**.
 
 ---
 
@@ -488,20 +488,21 @@ Docs: `src/documentation/README_en.md` (ID mirror: `README_id.md`) · Examples: 
 
 ## 9. kitmap — Embedded Document Store (.kitmap)
 
-**Package:** `kitmap` | **File:** `library/kitmap/src/` | **Tests:** 83 unit + 8 doctest
+**Package:** `kitmap` | **File:** `library/kitmap/src/` | **Tests:** 134 unit + 1 ignored + 11 doctest
 
-Single-file embedded document store for JSON documents with `json!{}` macro query (MongoDB-like). Reads via velox mmap (`velox::read`/`map` + page cache), writes via **pwrite in-place per page** (`FileExt::write_at`, persistent file handle; optional fsync in durable mode). 1GB target, single-process, `parking_lot::RwLock` per collection. **Optional schema**: `open_with_schema<T>` makes every write API follow struct `T`; non-conforming files are auto-migrated to `{path}.old`. **Auto-recreate**: if the file is deleted at runtime, the next operation that touches disk recreates it at the same path from RAM state (header + page cache). *Limitation: pages load lazily, so recreate keeps only cached pages — call `query().collect()` once at session start for a full cache.*
+Single-file embedded document store for JSON documents with `json!{}` macro query (MongoDB-like). **Format V3 (hybrid)**: fixed 4KB B+Tree index written **pwrite in-place** (`FileExt::write_at`, persistent handle, optional fsync in durable mode); full (sealed) data pages are **zstd level 3-compressed** and appended as variable-length blocks in the **cold region** (`[magic "KMB1"][data_id][len][kind][crc32][zstd(payload)]`, cached in the `block_index` RAM cache); blocks with kind `KIND_SNAPPY` (older V3 files) are still decoded. One active data page (4KB uncompressed hot slot) sits at the end of the file. The index is separated from the cold region by a **~3MB slack reserve**; when the index gets close, an insert triggers **auto-compact** (`index_space_exhausted`). 1GB target, single-process, `parking_lot::RwLock` per collection. **Optional schema**: `open_with_schema<T>` makes every write API follow struct `T`; non-conforming files are auto-migrated to `{path}.old`. **Auto-recreate**: if the file is deleted at runtime, the next operation that touches disk recreates it at the same path from RAM state (header + cache). *Limitation: pages load lazily, so recreate keeps only cached pages — call `query().collect()` once at session start for a full cache.* **Bounded RAM cache** (LRU) via `KitmapOptions { cache_limit_bytes }`; **cross-process lock** sidecar `{path}.kitlock` (fs4). **Secondary index**: `create_index(field)`/`drop_index(field)`/`indexes()` + `KitmapOptions { indexes }` (builder `with_index(field)`) — open-time indexes are built from existing documents; on the create variants (`create_opt`/`create_with_schema_opt`) the `indexes` fields are **pre-registered** as empty indexes in the catalog when the file is created. Persistent secondary B+Tree with sortable `Vec<u8>` keys (speeds up Eq/In/range; other queries fall back to a still-correct full scan). **Store info**: `info()` → `StoreInfo` (Serialize): all V3 header fields (`HeaderInfo`), file size, active index list (`IndexInfo`), and open options (cache/lock).
 
 ### Modules
 
 | Module | Features |
 |-------|-------|
 | `error.rs` | `KitmapError` (10 variants, incl. `Schema`), `KitmapResult<T>` |
-| `format.rs` | `Header` (magic `KMAP`, 64B, incl. `schema_fingerprint` bytes 44..52), `DocRecord`, `Footer` (32B), `PageId`, `PAGE_SIZE=4096` |
-| `storage.rs` | `Storage::open`, page cache, `allocate_page`, `read_page`, `write_page_buffered`/`fast` (pwrite in-place, fsync when buffered), `mark_deleted`, `flush_header`, `reload` (compact, reopen handle), **auto-recreate** (missing file at runtime → recreated from RAM state at same path, no reset) |
+| `format.rs` | `Header` (magic `KMAP`, **128B** V3: `doc_count`, `root_page_id`, `free_page_id`, `next_page_id`, `schema_fingerprint` bytes 44..52, `active_data_page`, `next_data_page_id`, `cold_start_offset`, `hot_slot_offset`), `ColdBlockMeta` (`COLD_MAGIC "KMB1"`, `BLOCK_HEADER_SIZE=24`, `KIND_SNAPPY=0` legacy, `KIND_ZSTD=1` default, `DEFAULT_ZSTD_LEVEL=3`) + `encode_cold_block`/`decode_cold_block` (zstd default / snappy legacy + crc32), `DocRecord`, `PageId`, `PAGE_SIZE=4096`, `SLACK_SIZE=3MB`, `INDEX_SPACE_THRESHOLD` |
+| `storage.rs` | `Storage::open`, **V3 hybrid**: `block_index` (cold-block directory offset+len; **cache stores decoded raw pages** — zstd decompress + crc only on cache miss), `hot_slot` (active 4KB uncompressed data page), `append_hot`/`seal_hot`/`append_cold_block` (zstd compression), `read_data_page` (hot from RAM / cold via raw-page cache), `index_space_exhausted` (auto-compact trigger), `allocate_page` (index), `read_page`/`write_page_buffered`/`fast` (pwrite in-place, fsync when buffered), `mark_record_deleted`, `flush_header`, `reload` (compact, reopen handle), **auto-recreate** (missing file at runtime → recreated from RAM state at same path, no reset), **bounded LRU cache** (`StorageOptions { cache_limit_bytes }`, lazy load + byte-based eviction), **cross-process lock** (`{path}.kitlock` via `fs4`, `lock: bool`), free-list |
 | `btree.rs` | `BTree` — B+Tree for primary key: insert (auto split), search, range_scan, delete (remove key + mark record deleted) |
-| `query.rs` | `parse_where(json!{})` → `Filter` AST: `=`, `!=`, `>`, `<`, `>=`, `<=`, `in`, `not_in`, `$or`; nested fields (`"address.city"`); `QueryBuilder` (`which/sort/sort_desc/limit/matches`) |
-| `api.rs` | `Kitmap` (open/open_with_schema/clone_ref/insert/insert_fast/get_by_id/update_by_id/update_by_filter/update/delete_by_id/delete_by_filter/delete/query/count/compact/flush), `QueryHandle`, `UpdateHandle`, `DeleteHandle`, `Document` |
+| `sindex.rs` | `SIndex` — persistent secondary B+Tree: **sortable** `Vec<u8>` keys (`encode_key` kind null/bool/num/str + `sortable_f64`), leaf/internal split (SPLIT_BYTES), `range` (exact/prefix/bounds, dedup), **catalog page type 2** (`catalog_all/fields/map/set/remove`, root in header `secondary_root` 84..92), zero-page = empty leaf |
+| `query.rs` | `parse_where(json!{})` → `Filter` AST: `=`, `!=`, `>`, `<`, `>=`, `<=`, `in`, `not_in`, `$or`; nested fields (`"address.city"`); `QueryBuilder` (`which/sort/sort_desc/limit/matches`); **secondary-index query planner** `candidate_offsets` (Eq/In/range on AND conjunctions use the index; Or/Ne/NotIn/non-encodable → full-scan fallback) |
+| `api.rs` | `Kitmap` (open/open_opt/open_with_schema/create/create_with_schema/**create_opt**/**create_with_schema_opt**/clone_ref/insert/insert_fast/get_by_id/update_by_id/update_by_filter/update/delete_by_id/delete_by_filter/delete/query/count/**info**/compact/flush/**create_index**/**drop_index**/**indexes**), `KitmapOptions` (cache_limit_bytes/lock/indexes + builder `with_index(field)`/`with_cache_limit_bytes(bytes)`/`with_lock(bool)`), `StoreInfo`/`HeaderInfo`/`IndexInfo` (`info()` result — V3 header + file size + active indexes + open options, `Serialize`), `QueryHandle`, `UpdateHandle`, `DeleteHandle`, `Document` |
 
 ### Usage
 
@@ -525,7 +526,8 @@ let users = db.query()
 - **Root page** (empty leaf) is written when a new file is created (`next_page_id` starts at 1) — first search in insert (duplicate check) must not fail reading page 0.
 - **Internal separator keys are real document keys** → `search` on exact separator match descends to `children[idx+1]`.
 - **Leaf delete** removes both `keys[idx]` and `data_offsets[idx]`.
-- **Compact**: write new file → rename → `Storage::reload()` (clear cache + re-read header) + rebuild `BTree` from new root.
+- **Compact**: write a new file (RAM state: header + index + cold blocks + hot slot) → rename → `Storage::reload()` (clear caches + re-read header); also triggered **automatically** when the index approaches the cold region (`index_space_exhausted`).
+- **Secondary index**: one persistent secondary B+Tree per indexed field — sortable `Vec<u8>` keys, duplicate keys allowed; maintenance is automatic on insert/delete/compact; the query planner only uses the index for Eq/In/range on `AND` conjunctions, otherwise it falls back to a full scan (results stay correct).
 
 ### Full Documentation
 

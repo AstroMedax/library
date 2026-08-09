@@ -1,8 +1,12 @@
 //! Query engine — json!{} → filter AST + evaluator.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::error::{KitmapError, KitmapResult};
+use crate::sindex::{encode_key, SIndex};
+use crate::storage::Storage;
 
 // ─── Filter AST ───────────────────────────────────────────────────────────────
 
@@ -62,6 +66,120 @@ impl Filter {
             Self::And(filters) => filters.iter().all(|f| f.eval(doc)),
             Self::Or(filters) => filters.iter().any(|f| f.eval(doc)),
         }
+    }
+
+    /// Pilih satu term (`Eq`/`In`/range) yang bisa di-scan via secondary index.
+    /// Prioritas: `Eq`/`In` (selektif) > range. Traversal AND melihat semua
+    /// conjunct; `Ne`/`NotIn`/`Or` tidak dipakai (tidak bisa memakai index
+    /// satu-field karena hasilnya bukan superset yang benar).
+    fn best_term<'a>(&'a self, storage: &Storage) -> Option<(String, &'a Filter)> {
+        let mut best: Option<(u8, String, &'a Filter)> = None;
+        Self::collect_indexable(self, storage, &mut best);
+        best.map(|(_, field, term)| (field, term))
+    }
+
+    fn collect_indexable<'a>(
+        f: &'a Filter,
+        storage: &Storage,
+        best: &mut Option<(u8, String, &'a Filter)>,
+    ) {
+        match f {
+            Self::Eq(field, _) | Self::In(field, _) => {
+                if storage.has_secondary_index(field) {
+                    let score = 2u8;
+                    if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                        *best = Some((score, field.clone(), f));
+                    }
+                }
+            }
+            Self::Gt(field, _) | Self::Ge(field, _) | Self::Lt(field, _) | Self::Le(field, _) => {
+                if storage.has_secondary_index(field) {
+                    let score = 1u8;
+                    if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                        *best = Some((score, field.clone(), f));
+                    }
+                }
+            }
+            Self::And(filters) => {
+                for c in filters {
+                    Self::collect_indexable(c, storage, best);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Kumpulkan kandidat `data_offset` dari secondary index B+Tree persisten.
+    /// Return `Ok(None)` bila filter ini tidak memakai index → caller harus
+    /// full-scan (hasil scan index bukan superset yang sah).
+    pub fn candidate_offsets(&self, storage: &Storage) -> KitmapResult<Option<Vec<u32>>> {
+        let Some((field, term)) = self.best_term(storage) else {
+            return Ok(None);
+        };
+        let Some(root) = storage.secondary_root_of(&field)? else {
+            return Ok(None);
+        };
+        let tree = SIndex::new(root);
+        let mut out = HashSet::new();
+
+        let mut scan_eq = |v: &Value| -> KitmapResult<bool> {
+            let Some(key) = encode_key(v) else {
+                return Ok(false);
+            };
+            for off in tree.range(storage, Some(&key), Some(&key), true, true)? {
+                out.insert(off);
+            }
+            Ok(true)
+        };
+
+        match term {
+            Self::Eq(_, v) => {
+                if !scan_eq(v)? {
+                    return Ok(None);
+                }
+            }
+            Self::In(_, values) => {
+                for v in values {
+                    if !scan_eq(v)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            Self::Gt(_, v) => {
+                let Some(lo) = encode_key(v) else {
+                    return Ok(None);
+                };
+                for off in tree.range(storage, Some(&lo), None, false, true)? {
+                    out.insert(off);
+                }
+            }
+            Self::Ge(_, v) => {
+                let Some(lo) = encode_key(v) else {
+                    return Ok(None);
+                };
+                for off in tree.range(storage, Some(&lo), None, true, true)? {
+                    out.insert(off);
+                }
+            }
+            Self::Lt(_, v) => {
+                let Some(hi) = encode_key(v) else {
+                    return Ok(None);
+                };
+                for off in tree.range(storage, None, Some(&hi), true, false)? {
+                    out.insert(off);
+                }
+            }
+            Self::Le(_, v) => {
+                let Some(hi) = encode_key(v) else {
+                    return Ok(None);
+                };
+                for off in tree.range(storage, None, Some(&hi), true, true)? {
+                    out.insert(off);
+                }
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(out.into_iter().collect()))
     }
 
     /// Resolve field path (support nested: "address.city").
@@ -261,6 +379,17 @@ impl QueryBuilder {
     /// Batas jumlah hasil (None jika tidak di-set).
     pub fn limit_value(&self) -> Option<usize> {
         self.limit
+    }
+
+    /// Gabungkan semua filter menjadi satu `Filter::And` (None bila kosong).
+    /// Dipakai query planner (secondary index) agar bisa di-evaluasi sebagai
+    /// satu AST.
+    pub(crate) fn combined_filter(&self) -> Option<Filter> {
+        match self.filters.len() {
+            0 => None,
+            1 => Some(self.filters[0].clone()),
+            _ => Some(Filter::And(self.filters.clone())),
+        }
     }
 }
 

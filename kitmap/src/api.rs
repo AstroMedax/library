@@ -1,5 +1,6 @@
 //! API utama: Kitmap struct + insert/update/delete/query/compact.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,10 +13,63 @@ use serde_json::{json, Value};
 use crate::btree::{BTree, BTreeNode};
 use crate::error::{KitmapError, KitmapResult};
 use crate::format::{
-    DocRecord, Header, PageId, SlotPage, HEADER_SIZE, PAGE_SIZE, pack_offset, unpack_offset,
+    DocRecord, Header, PageId, SlotPage, HEADER_SIZE, pack_offset, unpack_offset,
 };
 use crate::query::QueryBuilder;
-use crate::storage::Storage;
+use crate::sindex::{encode_key, SIndex};
+use crate::storage::{Storage, StorageOptions};
+
+// ─── KitmapOptions ────────────────────────────────────────────────────────────
+
+/// Opsi pembukaan `Kitmap` — batas RAM cache, cross-process lock, dan index
+/// sekunder (dibangun saat open bila tersedia).
+#[derive(Debug, Clone)]
+pub struct KitmapOptions {
+    /// Batas total RAM cache (page index + blok cold payload) dalam byte.
+    /// `None` = tanpa batas (perilaku lama: semua data di-RAM).
+    pub cache_limit_bytes: Option<usize>,
+    /// Ambil exclusive lock (`{path}.kitlock`) saat buka — mencegah dua proses
+    /// membuka file yang sama bersamaan. `true` = default.
+    pub lock: bool,
+    /// Field yang di-index sekunder (ordered B+Tree persisten) saat open.
+    pub indexes: Vec<String>,
+}
+
+impl Default for KitmapOptions {
+    fn default() -> Self {
+        Self {
+            cache_limit_bytes: None,
+            lock: true,
+            indexes: Vec::new(),
+        }
+    }
+}
+
+impl KitmapOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builder: tambahkan field yang ikut di-index sekunder saat open/create.
+    pub fn with_index(mut self, field: impl Into<String>) -> Self {
+        self.indexes.push(field.into());
+        self
+    }
+
+    /// Builder: set batas RAM cache (byte). Default `None` = tanpa batas.
+    pub fn with_cache_limit_bytes(mut self, bytes: usize) -> Self {
+        self.cache_limit_bytes = Some(bytes);
+        self
+    }
+
+    /// Builder: set apakah sidecar cross-process lock `{path}.kitlock`
+    /// diambil saat buka. Default `true`.
+    pub fn with_lock(mut self, lock: bool) -> Self {
+        self.lock = lock;
+        self
+    }
+}
+
 
 // ─── Kitmap ───────────────────────────────────────────────────────────────────
 
@@ -46,6 +100,12 @@ pub struct Kitmap<T = Value> {
     lifecycle: Arc<RwLock<()>>,
     /// Validator skema (jika dibuka via `open_with_schema`). Di-share oleh `clone_ref`.
     validator: Option<Arc<dyn SchemaValidator>>,
+    /// Opsi buka (batas cache, lock, index sekunder) — dipakai compact.
+    options: KitmapOptions,
+    /// Index sekunder: `field → root_page` B+Tree. State in-memory — disinkron
+    /// saat open (catalog), create_index, dan compact. Maintenance insert/
+    /// update/delete membaca map ini (bukan catalog dari disk).
+    indexes: RwLock<HashMap<String, PageId>>,
     /// Tipe struct skema (untuk insert yang divalidasi saat compile).
     _marker: PhantomData<fn() -> T>,
 }
@@ -57,6 +117,61 @@ pub struct Document {
     pub id: u64,
     /// Isi document (`serde_json::Value`).
     pub data: Value,
+}
+
+/// Info lengkap store — hasil [`Kitmap::info`].
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreInfo {
+    /// Path file `.kitmap` (dengan ekstensi).
+    pub path: String,
+    /// Ukuran file di disk dalam byte.
+    pub file_size: u64,
+    /// Isi header format V3.
+    pub header: HeaderInfo,
+    /// Index sekunder yang aktif (urut alfabet per field).
+    pub indexes: Vec<IndexInfo>,
+    /// Batas RAM cache (byte) dari opsi pembukaan. `None` = tanpa batas.
+    pub cache_limit_bytes: Option<usize>,
+    /// Apakah sidecar lock `{path}.kitlock` diambil saat buka.
+    pub lock: bool,
+}
+
+/// Field-field metadata header `.kitmap` (format V3, 128 byte).
+#[derive(Debug, Clone, Serialize)]
+pub struct HeaderInfo {
+    /// Versi format file (harus `== VERSION`).
+    pub version: u32,
+    /// Ukuran page dalam byte.
+    pub page_size: u32,
+    /// Jumlah document aktif.
+    pub doc_count: u64,
+    /// Page akar B+Tree primary key.
+    pub root_page_id: u64,
+    /// Kepala free-list (`u64::MAX` = kosong).
+    pub free_page_id: u64,
+    /// Index page berikutnya yang akan dialokasi.
+    pub next_page_id: u64,
+    /// Sidik jari skema (`type_name::<T>()` via `open_with_schema`); `0` = tanpa skema.
+    pub schema_fingerprint: u64,
+    /// Data page aktif (hot slot) — tempat append record baru.
+    pub active_data_page: u64,
+    /// Data page berikutnya yang akan dialokasi.
+    pub next_data_page_id: u64,
+    /// Offset byte awal cold region (setelah index + slack reserve).
+    pub cold_start_offset: u64,
+    /// Offset byte hot slot (4KB uncompressed).
+    pub hot_slot_offset: u64,
+    /// Root page catalog index sekunder (page type 2); `0` = tanpa index.
+    pub secondary_root: u64,
+}
+
+/// Satu index sekunder yang aktif.
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexInfo {
+    /// Field yang di-index.
+    pub field: String,
+    /// Root page B+Tree sekunder.
+    pub root_page_id: u64,
 }
 
 /// Validator skema dokumen — menolak doc yang tidak mengikuti struct.
@@ -121,6 +236,32 @@ fn migrate_to_old(path: &Path) -> KitmapResult<()> {
     Ok(())
 }
 
+/// Pre-register index sekunder kosong (root page + catalog entry) untuk field
+/// yang diminta `options.indexes` pada file baru hasil `create*`. File masih
+/// kosong (tanpa doc) — index cukup berupa root page kosong di catalog;
+/// maintenance mengisinya saat insert berikutnya. Handle storage dibuka singkat
+/// lalu ditutup (sidecar lock dilepas otomatis via `Drop`).
+fn pre_register_indexes(path: &Path, options: &KitmapOptions) -> KitmapResult<()> {
+    if options.indexes.is_empty() {
+        return Ok(());
+    }
+    let so = StorageOptions {
+        cache_limit_bytes: options.cache_limit_bytes,
+        lock: options.lock,
+    };
+    let storage = Storage::open_opt(path, so)?;
+    let existing = crate::sindex::catalog_map(&storage)?;
+    let mut seen = std::collections::HashSet::new();
+    for field in &options.indexes {
+        if !seen.insert(field.clone()) || existing.contains_key(field) {
+            continue;
+        }
+        let root = storage.allocate_page()?;
+        crate::sindex::catalog_set(&storage, field, root)?;
+    }
+    Ok(())
+}
+
 impl Kitmap<Value> {
     /// Buat file `.kitmap` kosong yang valid **tanpa membukanya**.
     ///
@@ -172,27 +313,90 @@ impl Kitmap<Value> {
         Ok(p)
     }
 
+    /// Buat file `.kitmap` kosong free-form dengan opsi — tanpa membukanya.
+    ///
+    /// Sama seperti [`Kitmap::create`], tapi opsi [`KitmapOptions`] dihormati:
+    /// field di `options.indexes` di-**pre-register** sebagai index sekunder
+    /// kosong di catalog file, sehingga `open` nanti (dengan opsi apa pun)
+    /// langsung memakainya. **Overwrite** bila file sudah ada.
+    ///
+    /// ```rust,no_run
+    /// use kitmap::prelude::*;
+    /// let path = Kitmap::create_opt("data/users", KitmapOptions::new().with_index("name")).unwrap();
+    /// let db = Kitmap::open(path).unwrap();
+    /// ```
+    pub fn create_opt(path: impl AsRef<Path>, options: KitmapOptions) -> KitmapResult<PathBuf> {
+        let p = ensure_kitmap_ext(path.as_ref());
+        Storage::create(&p, 0)?;
+        pre_register_indexes(&p, &options)?;
+        Ok(p)
+    }
+
+    /// Buat file `.kitmap` kosong untuk skema `T` dengan opsi — tanpa membukanya.
+    ///
+    /// Sama seperti [`Kitmap::create_with_schema`], tapi opsi [`KitmapOptions`]
+    /// dihormati: field di `options.indexes` di-**pre-register** sebagai index
+    /// sekunder kosong di catalog file, sehingga `open` nanti (dengan opsi apa
+    /// pun) langsung memakainya. **Overwrite** bila file sudah ada.
+    ///
+    /// ```rust,no_run
+    /// use kitmap::prelude::*;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Serialize, Deserialize)]
+    /// struct User { id: u64, name: String }
+    ///
+    /// let path = Kitmap::create_with_schema_opt::<User>(
+    ///     "data/users",
+    ///     KitmapOptions::new().with_index("name"),
+    /// ).unwrap();
+    /// let db = Kitmap::open_with_schema::<User>(path).unwrap();
+    /// ```
+    pub fn create_with_schema_opt<T>(
+        path: impl AsRef<Path>,
+        options: KitmapOptions,
+    ) -> KitmapResult<PathBuf>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        let p = ensure_kitmap_ext(path.as_ref());
+        Storage::create(&p, schema_fingerprint::<T>())?;
+        pre_register_indexes(&p, &options)?;
+        Ok(p)
+    }
+
     /// Buka atau buat file `.kitmap` tanpa skema (free-form document).
     ///
     /// Ekstensi `.kitmap` **otomatis ditambahkan** bila path belum memilikinya —
     /// `open("data/users")` membuka `data/users.kitmap`.
     pub fn open(path: impl AsRef<Path>) -> KitmapResult<Kitmap<Value>> {
+        Self::open_opt(path, KitmapOptions::default())
+    }
+
+    /// Buka atau buat file `.kitmap` tanpa skema dengan opsi khusus
+    /// ([`KitmapOptions`]: batas cache RAM, lock, index sekunder).
+    pub fn open_opt(path: impl AsRef<Path>, options: KitmapOptions) -> KitmapResult<Kitmap<Value>> {
         let p = ensure_kitmap_ext(path.as_ref());
-        let storage = match Storage::open(&p) {
+        let so = StorageOptions {
+            cache_limit_bytes: options.cache_limit_bytes,
+            lock: options.lock,
+        };
+        let storage = match Storage::open_opt(&p, so) {
             Ok(s) => Arc::new(s),
+            Err(KitmapError::AlreadyLocked) => return Err(KitmapError::AlreadyLocked),
             Err(e) => {
                 // File ada tapi bukan kitmap valid / versi lama (V1) → drop:
                 // migrasi ke `.old` lalu buat file baru (konsisten dengan
                 // open_with_schema). User memilih tanpa migrasi data lama.
                 if p.exists() {
                     migrate_to_old(&p)?;
-                    Arc::new(Storage::open(&p)?)
+                    Arc::new(Storage::open_opt(&p, so)?)
                 } else {
                     return Err(e);
                 }
             }
         };
-        Kitmap::<Value>::assemble(p, storage, None)
+        Kitmap::<Value>::assemble(p, storage, None, options)
     }
 
     /// Buka file `.kitmap` dengan skema struct `T` (opsional, per-sesi).
@@ -215,18 +419,34 @@ impl Kitmap<Value> {
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
+        Self::open_with_schema_opt(path, KitmapOptions::default())
+    }
+
+    /// Buka file `.kitmap` dengan skema struct `T` + opsi khusus
+    /// ([`KitmapOptions`]: batas cache RAM, lock, index sekunder).
+    pub fn open_with_schema_opt<T>(
+        path: impl AsRef<Path>,
+        options: KitmapOptions,
+    ) -> KitmapResult<Kitmap<T>>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
         let p = ensure_kitmap_ext(path.as_ref());
         let fp = schema_fingerprint::<T>();
         let validator: Arc<dyn SchemaValidator> = Arc::new(SerdeValidator::<T>(PhantomData));
+        let so = StorageOptions {
+            cache_limit_bytes: options.cache_limit_bytes,
+            lock: options.lock,
+        };
 
         // Cek keberadaan SEBELUM Storage::open (yang otomatis membuat file baru).
         let exists = p.exists();
 
         if !exists {
-            let storage = Arc::new(Storage::open(&p)?);
+            let storage = Arc::new(Storage::open_opt(&p, so)?);
             storage.header().write().schema_fingerprint = fp;
             storage.flush_header(false)?;
-            return Kitmap::<T>::assemble(p, storage, Some(validator));
+            return Kitmap::<T>::assemble(p, storage, Some(validator), options);
         }
 
         // File existing.
@@ -236,22 +456,23 @@ impl Kitmap<Value> {
             && meta.len() < HEADER_SIZE
         {
             migrate_to_old(&p)?;
-            let storage = Arc::new(Storage::open(&p)?);
+            let storage = Arc::new(Storage::open_opt(&p, so)?);
             storage.header().write().schema_fingerprint = fp;
             storage.flush_header(false)?;
-            return Kitmap::<T>::assemble(p, storage, Some(validator));
+            return Kitmap::<T>::assemble(p, storage, Some(validator), options);
         }
 
-        let storage = match Storage::open(&p) {
+        let storage = match Storage::open_opt(&p, so) {
             Ok(s) => Arc::new(s),
+            Err(KitmapError::AlreadyLocked) => return Err(KitmapError::AlreadyLocked),
             Err(e) => {
                 // File ada tapi bukan kitmap valid → tidak sesuai → migrasi.
                 if p.exists() {
                     migrate_to_old(&p)?;
-                    let storage = Arc::new(Storage::open(&p)?);
+                    let storage = Arc::new(Storage::open_opt(&p, so)?);
                     storage.header().write().schema_fingerprint = fp;
                     storage.flush_header(false)?;
-                    return Kitmap::<T>::assemble(p, storage, Some(validator));
+                    return Kitmap::<T>::assemble(p, storage, Some(validator), options);
                 }
                 return Err(e);
             }
@@ -260,7 +481,7 @@ impl Kitmap<Value> {
         // Fast path: fingerprint sama → file sudah mengikuti skema ini.
         let stored = storage.header().read().schema_fingerprint;
         if stored == fp {
-            return Kitmap::<T>::assemble(p, storage, Some(validator));
+            return Kitmap::<T>::assemble(p, storage, Some(validator), options);
         }
 
         // Mismatch / legacy: scan semua doc, cek konformitas.
@@ -270,16 +491,16 @@ impl Kitmap<Value> {
         if !conforms {
             drop(storage);
             migrate_to_old(&p)?;
-            let storage = Arc::new(Storage::open(&p)?);
+            let storage = Arc::new(Storage::open_opt(&p, so)?);
             storage.header().write().schema_fingerprint = fp;
             storage.flush_header(false)?;
-            return Kitmap::<T>::assemble(p, storage, Some(validator));
+            return Kitmap::<T>::assemble(p, storage, Some(validator), options);
         }
 
         // Adopt: semua doc sesuai → catat fingerprint, biarkan file.
         storage.header().write().schema_fingerprint = fp;
         storage.flush_header(false)?;
-        Kitmap::<T>::assemble(p, storage, Some(validator))
+        Kitmap::<T>::assemble(p, storage, Some(validator), options)
     }
 }
 
@@ -289,11 +510,42 @@ impl<T> Kitmap<T> {
         path: PathBuf,
         storage: Arc<Storage>,
         validator: Option<Arc<dyn SchemaValidator>>,
+        options: KitmapOptions,
     ) -> KitmapResult<Kitmap<T>> {
         let header = storage.header().clone();
         let h = header.read();
         let tree = BTree::new(h.root_page_id);
         drop(h);
+
+        // Index sekunder: muat dari catalog, lalu bangun index yang diminta
+        // opsi (`options.indexes`) tapi belum ada di file.
+        let mut indexes = crate::sindex::catalog_map(&storage)?;
+        let to_build: Vec<String> = options
+            .indexes
+            .iter()
+            .filter(|f| !indexes.contains_key(*f))
+            .cloned()
+            .collect();
+        if !to_build.is_empty() {
+            let docs = scan_storage_with_offsets(&storage)?;
+            let mut built: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for field in &to_build {
+                if !built.insert(field.clone()) {
+                    continue;
+                }
+                let root = storage.allocate_page()?;
+                let mut itree = SIndex::new(root);
+                for (_id, offset, data) in &docs {
+                    if let Some(v) = data.get(field)
+                        && let Some(key) = encode_key(v)
+                    {
+                        itree.insert(&storage, &key, *offset)?;
+                    }
+                }
+                crate::sindex::catalog_set(&storage, field, itree.root())?;
+                indexes.insert(field.clone(), itree.root());
+            }
+        }
 
         Ok(Self {
             path,
@@ -302,6 +554,8 @@ impl<T> Kitmap<T> {
             tree: Arc::new(RwLock::new(tree)),
             lifecycle: Arc::new(RwLock::new(())),
             validator,
+            options,
+            indexes: RwLock::new(indexes),
             _marker: PhantomData,
         })
     }
@@ -322,6 +576,8 @@ impl<T> Kitmap<T> {
             tree: Arc::clone(&self.tree),
             lifecycle: Arc::clone(&self.lifecycle),
             validator: self.validator.clone(),
+            options: self.options.clone(),
+            indexes: RwLock::new(self.indexes.read().clone()),
             _marker: PhantomData,
         }
     }
@@ -376,7 +632,12 @@ impl<T> Kitmap<T> {
         };
         let encoded = record.encode();
 
-        let (page_id, slot) = self.append_record(&encoded, fast)?;
+        // Auto-compact bila index region nyaris menabrak cold region (V3).
+        self.ensure_index_space()?;
+
+        // Append ke hot slot (V3: page data aktif uncompressed; bila penuh
+        // di-seal + dikompres ke cold region oleh storage).
+        let (page_id, slot) = self.storage.append_hot(&encoded, fast)?;
         let data_offset = pack_offset(page_id.0, slot);
 
         // Insert ke B+Tree
@@ -384,6 +645,9 @@ impl<T> Kitmap<T> {
             let mut tree = self.tree.write();
             tree.insert(&self.storage, id, data_offset)?;
         }
+
+        // Index sekunder: tambahkan entry field yang di-index (bila ada di doc).
+        self.index_insert(&doc, data_offset)?;
 
         // Update header
         {
@@ -395,50 +659,14 @@ impl<T> Kitmap<T> {
         Ok(())
     }
 
-    /// Append record ke page data aktif (slot-page V2). Kalau page aktif penuh,
-    /// alokasi page baru lalu jadikan page aktif. Mengembalikan `(page_id, slot)`.
-    fn append_record(&self, encoded: &[u8], fast: bool) -> KitmapResult<(PageId, u32)> {
-        // Baca page aktif. Mutasi serialized oleh lifecycle write guard, jadi
-        // aman tanpa memegang lock header selama proses (hindari deadlock dengan
-        // allocate_page yang mengambil header.write()).
-        let mut page_id = self.header.read().active_page;
-        if page_id.0 == 0 {
-            page_id = self.storage.allocate_page()?;
-            self.header.write().active_page = page_id;
+    /// Auto-compact bila index region (fixed 4KB, tumbuh ke kanan) tinggal
+    /// sedikit lagi menabrak cold region (append di ujung file). Menjaga
+    /// invariant V3: index dan cold region tidak pernah saling menimpa.
+    fn ensure_index_space(&self) -> KitmapResult<()> {
+        if self.storage.index_space_exhausted() {
+            self.compact_internal()?;
         }
-
-        let mut page_buf = [0u8; PAGE_SIZE as usize];
-        // Page aktif yang belum pernah dialokasi/ditulis (mis. page 1 di file
-        // baru) → anggap page kosong (SlotPage::append menormalkan zero-page).
-        let next_page_id = self.header.read().next_page_id;
-        if page_id.0 < next_page_id {
-            let data = self.storage.read_page(page_id)?;
-            page_buf.copy_from_slice(&data[..PAGE_SIZE as usize]);
-        }
-
-        if let Some(slot) = SlotPage::append(&mut page_buf, encoded) {
-            if fast {
-                self.storage.write_page_fast(page_id, &page_buf)?;
-            } else {
-                self.storage.write_page_buffered(page_id, &page_buf)?;
-            }
-            return Ok((page_id, slot));
-        }
-
-        // Page aktif penuh → alokasi page baru.
-        let new_page = self.storage.allocate_page()?;
-        self.header.write().active_page = new_page;
-        let mut new_buf = [0u8; PAGE_SIZE as usize];
-        SlotPage::empty().encode(&mut new_buf);
-        let slot = SlotPage::append(&mut new_buf, encoded).ok_or_else(|| {
-            KitmapError::Serialize("record lebih besar dari satu page".into())
-        })?;
-        if fast {
-            self.storage.write_page_fast(new_page, &new_buf)?;
-        } else {
-            self.storage.write_page_buffered(new_page, &new_buf)?;
-        }
-        Ok((new_page, slot))
+        Ok(())
     }
 
     fn extract_or_generate_id(&self, doc: &Value) -> KitmapResult<u64> {
@@ -501,7 +729,7 @@ impl<T> Kitmap<T> {
         drop(tree);
 
         let (page_id, slot) = unpack_offset(offset);
-        let page_data = self.storage.read_page(PageId(page_id))?;
+        let page_data = self.storage.read_data_page(PageId(page_id))?;
         let pos = SlotPage::slot_pos(&page_data, slot)
             .ok_or_else(|| KitmapError::Serialize("invalid slot offset".into()))?;
         let (record, _) = DocRecord::decode(&page_data[pos..])?;
@@ -572,6 +800,9 @@ impl<T> Kitmap<T> {
             return Ok(false);
         };
 
+        // Ambil doc lama SEBELUM tombstone (nilai field di-index untuk cleanup).
+        let old_doc = self.get_by_id_raw(id)?;
+
         // Tombstone record (soft delete, slot tetap stabil).
         self.storage.mark_record_deleted(offset, false)?;
 
@@ -579,6 +810,11 @@ impl<T> Kitmap<T> {
         {
             let tree = self.tree.write();
             tree.delete(&self.storage, id)?;
+        }
+
+        // Index sekunder: hapus entry doc yang dihapus.
+        if let Some(doc) = old_doc {
+            self.index_delete(&doc.data, offset)?;
         }
 
         // Update header
@@ -629,23 +865,97 @@ impl<T> Kitmap<T> {
         self.header.read().doc_count
     }
 
+    /// Ambil info lengkap store: isi header format V3, ukuran file, index
+    /// sekunder yang aktif, dan opsi pembukaan (cache/lock). Berguna untuk
+    /// diagnosis & instrumentasi.
+    ///
+    /// ```rust,no_run
+    /// use kitmap::prelude::*;
+    /// let db = Kitmap::open("data/users").unwrap();
+    /// let info = db.info().unwrap();
+    /// println!("{:?}", info.header);
+    /// println!("indexes: {:?}", info.indexes.iter().map(|i| &i.field).collect::<Vec<_>>());
+    /// ```
+    pub fn info(&self) -> KitmapResult<StoreInfo> {
+        let _guard = self.lifecycle.read();
+        let h = self.header.read();
+        let header = HeaderInfo {
+            version: h.version,
+            page_size: h.page_size,
+            doc_count: h.doc_count,
+            root_page_id: h.root_page_id.0,
+            free_page_id: h.free_page_id.0,
+            next_page_id: h.next_page_id,
+            schema_fingerprint: h.schema_fingerprint,
+            active_data_page: h.active_data_page.0,
+            next_data_page_id: h.next_data_page_id,
+            cold_start_offset: h.cold_start_offset,
+            hot_slot_offset: h.hot_slot_offset,
+            secondary_root: h.secondary_root.0,
+        };
+        drop(h);
+
+        let mut indexes: Vec<IndexInfo> = self
+            .indexes
+            .read()
+            .iter()
+            .map(|(field, root)| IndexInfo {
+                field: field.clone(),
+                root_page_id: root.0,
+            })
+            .collect();
+        indexes.sort_by(|a, b| a.field.cmp(&b.field));
+
+        let file_size = std::fs::metadata(&self.path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        Ok(StoreInfo {
+            path: self.path.to_string_lossy().into_owned(),
+            file_size,
+            header,
+            indexes,
+            cache_limit_bytes: self.options.cache_limit_bytes,
+            lock: self.options.lock,
+        })
+    }
+
     // ─── Compact ───────────────────────────────────────────────────────────
 
-    /// Compact file: hapus deleted docs, reclaim pages, rewrite file.
-    /// Eksekusi eksklusif (write guard) — menunggu semua operasi lain selesai.
+    /// Compact file: hapus deleted docs, reclaim pages (termasuk dead space
+    /// blok cold), rewrite file. Eksekusi eksklusif (write guard).
     pub fn compact(&self) -> KitmapResult<()> {
         let _guard = self.lifecycle.write();
+        self.compact_internal()
+    }
+
+    /// Implementasi compact tanpa lifecycle guard — dipanggil dari [`Kitmap::compact`]
+    /// (guard dipegang caller) maupun auto-compact di [`Kitmap::ensure_index_space`]
+    /// (guard write sudah dipegang oleh insert/update/delete).
+    fn compact_internal(&self) -> KitmapResult<()> {
         let all_docs = self.scan_all()?;
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let temp_path = dir.join(format!(".compact.{}.kitmap", std::process::id()));
         let schema_fp = self.header.read().schema_fingerprint;
 
-        // Buat file baru
-        let new_db = Kitmap::open(&temp_path)?;
+        // Bersihkan temp lama (bila ada dari compact sebelumnya yang gagal),
+        // termasuk sidecar lock-nya.
+        let _ = std::fs::remove_file(&temp_path);
+        let _ = std::fs::remove_file(temp_path.with_extension("kitlock"));
+
+        // Buat file baru — temp ini privat (fresh, hanya dipakai proses ini),
+        // jadi buka dengan `lock: false` agar tidak membuat sidecar `.kitlock`.
+        let no_lock = KitmapOptions {
+            lock: false,
+            ..KitmapOptions::default()
+        };
+        let new_db = Kitmap::open_opt(&temp_path, no_lock)?;
         new_db.header.write().schema_fingerprint = schema_fp;
         for doc in all_docs {
             new_db.insert_impl(doc.data, false)?;
         }
+        // Persist header (penting untuk db kosong — insert tidak pernah flush).
+        new_db.storage.flush_header(false)?;
 
         // Replace file lama
         drop(new_db);
@@ -659,6 +969,27 @@ impl<T> Kitmap<T> {
             let h = self.header.read();
             let new_tree = BTree::new(h.root_page_id);
             *self.tree.write() = new_tree;
+        }
+
+        // Rebuild secondary index (roots baru di file hasil compact).
+        let fields: Vec<String> = self.indexes.read().keys().cloned().collect();
+        if !fields.is_empty() {
+            let docs = scan_storage_with_offsets(&self.storage)?;
+            let mut new_indexes = std::collections::HashMap::new();
+            for field in fields {
+                let root = self.storage.allocate_page()?;
+                let mut itree = SIndex::new(root);
+                for (_id, offset, data) in &docs {
+                    if let Some(v) = data.get(&field)
+                        && let Some(key) = encode_key(v)
+                    {
+                        itree.insert(&self.storage, &key, *offset)?;
+                    }
+                }
+                crate::sindex::catalog_set(&self.storage, &field, itree.root())?;
+                new_indexes.insert(field, itree.root());
+            }
+            *self.indexes.write() = new_indexes;
         }
 
         Ok(())
@@ -702,6 +1033,7 @@ impl<T> Kitmap<T> {
         let root_page_id = h.root_page_id.0;
         let free_head = h.free_page_id.0;
         let next_page_id = h.next_page_id;
+        let next_data_page_id = h.next_data_page_id;
         let schema_fingerprint = h.schema_fingerprint;
 
         // ─── B+Tree nodes ────────────────────────────────────────────────────
@@ -733,7 +1065,7 @@ impl<T> Kitmap<T> {
                 }),
             });
         }
-        let btree_visited: Vec<u64> = nodes.iter().map(|(p, _)| p.0).collect();
+        let btree_pages = btree_pages;
 
         // ─── Free list ───────────────────────────────────────────────────────
         // Tiap free page menyimpan pointer next_free di 8 byte pertama.
@@ -746,14 +1078,11 @@ impl<T> Kitmap<T> {
         }
 
         // ─── Data pages ──────────────────────────────────────────────────────
-        // Page yang bukan node B+Tree dan bukan free-list = page record dokumen.
-        // V2: tiap page berisi beberapa record (slot-page).
+        // V3: data page id terpisah dari index page id. Page aktif dibaca dari
+        // hot slot; page sealed didekompres dari blok cold (read_data_page).
         let mut data_pages: Vec<Value> = Vec::new();
-        for i in 0..next_page_id {
-            if btree_visited.contains(&i) || free_list.contains(&i) {
-                continue;
-            }
-            let page_data = match self.storage.read_page(PageId(i)) {
+        for i in 1..next_data_page_id {
+            let page_data = match self.storage.read_data_page(PageId(i)) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
@@ -795,6 +1124,7 @@ impl<T> Kitmap<T> {
                 "root_page_id": root_page_id,
                 "free_page_id": free_head,
                 "next_page_id": next_page_id,
+                "next_data_page_id": next_data_page_id,
                 "schema_fingerprint": schema_fingerprint,
             },
             "btree": {
@@ -827,6 +1157,121 @@ impl<T> Kitmap<T> {
             }
         }
     }
+
+    // ─── Index Sekunder ─────────────────────────────────────────────────────
+
+    /// Insert doc ke semua index sekunder (field yang ada di doc).
+    fn index_insert(&self, doc: &Value, data_offset: u32) -> KitmapResult<()> {
+        let idx = self.indexes.read();
+        if idx.is_empty() {
+            return Ok(());
+        }
+        for (field, root) in idx.iter() {
+            if let Some(v) = doc.get(field)
+                && let Some(key) = encode_key(v)
+            {
+                let mut tree = SIndex::new(*root);
+                tree.insert(&self.storage, &key, data_offset)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hapus doc dari semua index sekunder (field yang ada di doc).
+    fn index_delete(&self, doc: &Value, data_offset: u32) -> KitmapResult<()> {
+        let idx = self.indexes.read();
+        if idx.is_empty() {
+            return Ok(());
+        }
+        for (field, root) in idx.iter() {
+            if let Some(v) = doc.get(field)
+                && let Some(key) = encode_key(v)
+            {
+                let tree = SIndex::new(*root);
+                tree.delete(&self.storage, &key, data_offset)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Baca satu document langsung dari `data_offset` (dipakai query via index).
+    fn read_doc_at(&self, offset: u32) -> KitmapResult<Option<Document>> {
+        let (page_id, slot) = unpack_offset(offset);
+        let page_data = self.storage.read_data_page(PageId(page_id))?;
+        let pos = SlotPage::slot_pos(&page_data, slot)
+            .ok_or_else(|| KitmapError::Serialize("invalid slot offset".into()))?;
+        let (record, _) = DocRecord::decode(&page_data[pos..])?;
+        if record.deleted {
+            return Ok(None);
+        }
+        let data: Value = serde_json::from_slice(&record.json_bytes)
+            .map_err(|e| KitmapError::Serialize(e.to_string()))?;
+        Ok(Some(Document {
+            id: record.id,
+            data,
+        }))
+    }
+
+    /// Doc kandidat untuk filter: via secondary index bila memungkinkan
+    /// (tanpa full-scan), fallback `scan_all` bila filter tidak memakai index.
+    fn docs_for_filter(&self, builder: &QueryBuilder) -> KitmapResult<Vec<Document>> {
+        let candidate_offsets = match builder.combined_filter() {
+            Some(f) => f.candidate_offsets(&self.storage)?,
+            None => None,
+        };
+        match candidate_offsets {
+            Some(offsets) => {
+                let mut out = Vec::with_capacity(offsets.len());
+                for off in offsets {
+                    if let Some(d) = self.read_doc_at(off)? {
+                        out.push(d);
+                    }
+                }
+                Ok(out)
+            }
+            None => self.scan_all(),
+        }
+    }
+
+    /// Buat index sekunder untuk `field` — bangun dari semua document saat ini.
+    /// Idempoten: index yang sudah ada tidak dibuat ulang.
+    pub fn create_index(&self, field: &str) -> KitmapResult<()> {
+        let _guard = self.lifecycle.write();
+        if self.indexes.read().contains_key(field) {
+            return Ok(());
+        }
+        let root = self.storage.allocate_page()?;
+        let mut tree = SIndex::new(root);
+        let docs = scan_storage_with_offsets(&self.storage)?;
+        for (_id, offset, data) in &docs {
+            if let Some(v) = data.get(field)
+                && let Some(key) = encode_key(v)
+            {
+                tree.insert(&self.storage, &key, *offset)?;
+            }
+        }
+        crate::sindex::catalog_set(&self.storage, field, tree.root())?;
+        self.indexes.write().insert(field.to_string(), tree.root());
+        Ok(())
+    }
+
+    /// Hapus index sekunder `field`. Return `true` bila index ada & dihapus.
+    pub fn drop_index(&self, field: &str) -> KitmapResult<bool> {
+        let _guard = self.lifecycle.write();
+        if !self.indexes.read().contains_key(field) {
+            return Ok(false);
+        }
+        crate::sindex::catalog_remove(&self.storage, field)?;
+        self.indexes.write().remove(field);
+        Ok(true)
+    }
+
+    /// Daftar field yang sedang di-index sekunder (urut alfabet).
+    pub fn indexes(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.indexes.read().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
 }
 
 /// Scan semua document dari storage (dipakai `scan_all` & `open_with_schema`).
@@ -837,39 +1282,95 @@ fn scan_storage(storage: &Storage) -> KitmapResult<Vec<Document>> {
     let tree = BTree::load(storage, root)?;
     let pairs = tree.range_scan(storage, None, None)?;
 
+    // Kelompokkan per page (pairs berurut id → record per page kontigu),
+    // agar tiap page hanya dibaca + didekode sekali.
+    let mut pages: Vec<(PageId, Vec<u32>)> = Vec::new();
     for (_id, offset) in pairs {
-        let (page_id, slot) = unpack_offset(offset);
-        let page_data = match storage.read_page(PageId(page_id)) {
+        let (pid, slot) = unpack_offset(offset);
+        let pid = PageId(pid);
+        match pages.last_mut() {
+            Some((p, slots)) if *p == pid => slots.push(slot),
+            _ => pages.push((pid, vec![slot])),
+        }
+    }
+
+    for (page_id, slots) in pages {
+        let page_data = match storage.read_data_page(page_id) {
             Ok(d) => d,
             Err(_) => continue,
         };
-        let Some(pos) = SlotPage::slot_pos(&page_data, slot) else {
-            continue;
-        };
-        let (record, _) = match DocRecord::decode(&page_data[pos..]) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        for slot in slots {
+            let Some(pos) = SlotPage::slot_pos(&page_data, slot) else {
+                continue;
+            };
+            let (record, _) = match DocRecord::decode(&page_data[pos..]) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
 
-        if record.deleted {
-            continue;
+            if record.deleted {
+                continue;
+            }
+
+            let data: Value = match serde_json::from_slice(&record.json_bytes) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+
+            results.push(Document {
+                id: record.id,
+                data,
+            });
         }
-
-        let data: Value = match serde_json::from_slice(&record.json_bytes) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        results.push(Document {
-            id: record.id,
-            data,
-        });
     }
 
     Ok(results)
 }
 
-// ─── Query Handle ─────────────────────────────────────────────────────────────
+/// Scan semua doc aktif beserta `data_offset`-nya — dipakai membangun index
+/// sekunder dari awal (`assemble` / `create_index` / compact rebuild).
+fn scan_storage_with_offsets(storage: &Storage) -> KitmapResult<Vec<(u64, u32, Value)>> {
+    let mut results = Vec::new();
+    let root = storage.header().read().root_page_id;
+    let tree = BTree::load(storage, root)?;
+    let pairs = tree.range_scan(storage, None, None)?;
+
+    // Kelompokkan per page — tiap page hanya dibaca + didekode sekali.
+    let mut pages: Vec<(PageId, Vec<(u64, u32)>)> = Vec::new();
+    for (id, offset) in pairs {
+        let (pid, slot) = unpack_offset(offset);
+        let pid = PageId(pid);
+        match pages.last_mut() {
+            Some((p, list)) if *p == pid => list.push((id, slot)),
+            _ => pages.push((pid, vec![(id, slot)])),
+        }
+    }
+
+    for (page_id, list) in pages {
+        let page_data = match storage.read_data_page(page_id) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        for (id, slot) in list {
+            let Some(pos) = SlotPage::slot_pos(&page_data, slot) else {
+                continue;
+            };
+            let (record, _) = match DocRecord::decode(&page_data[pos..]) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if record.deleted {
+                continue;
+            }
+            let data: Value = match serde_json::from_slice(&record.json_bytes) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            results.push((id, pack_offset(page_id.0, slot), data));
+        }
+    }
+    Ok(results)
+}
 
 /// Handle untuk query chaining.
 pub struct QueryHandle<'a, T = Value> {
@@ -947,7 +1448,9 @@ impl<'a, T> QueryHandle<'a, T> {
     }
 
     fn collect_inner(&self) -> KitmapResult<Vec<Document>> {
-        let all_docs = self.db.scan_all()?;
+        // Via secondary index bila memungkinkan (tanpa full-scan), lalu
+        // eval penuh + sort + limit di memori.
+        let all_docs = self.db.docs_for_filter(&self.builder)?;
         let mut results: Vec<Document> = all_docs
             .into_iter()
             .filter(|d| self.builder.matches(&d.data))
@@ -1020,7 +1523,7 @@ impl<'a, T> UpdateHandle<'a, T> {
         let patch = self.patch.ok_or_else(|| {
             KitmapError::QueryError("update requires .set(patch)".into())
         })?;
-        let all_docs = self.db.scan_all()?;
+        let all_docs = self.db.docs_for_filter(&self.builder)?;
         let mut count = 0;
         for doc in all_docs {
             if self.builder.matches(&doc.data) {
@@ -1051,7 +1554,7 @@ impl<'a, T> DeleteHandle<'a, T> {
     /// Return jumlah document yang terhapus.
     pub fn run(self) -> KitmapResult<usize> {
         let _guard = self.db.lifecycle.write();
-        let all_docs = self.db.scan_all()?;
+        let all_docs = self.db.docs_for_filter(&self.builder)?;
         let mut count = 0;
         for doc in all_docs {
             if self.builder.matches(&doc.data) {
@@ -1134,6 +1637,87 @@ mod tests {
     }
 
     #[test]
+    fn kitmap_options_default_lock_enabled() {
+        // Regresi T-035: default lock harus `true`, bukan `false` (bekas
+        // `#[derive(Default)]`). Kalau false, dua proses bisa buka file sama.
+        assert!(KitmapOptions::default().lock);
+        assert!(KitmapOptions::new().lock);
+        assert!(Kitmap::open_opt(tempdir().unwrap().path().join("opts.kitmap"), KitmapOptions::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn open_default_lock_creates_kitlock_and_rejects_second_open() {
+        // Regresi T-035: `Kitmap::open` (tanpa opsi) harus membuat `.kitlock`
+        // dan menolak proses kedua yang membuka path yang sama.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lock.kitmap");
+
+        let db = Kitmap::open(&path).unwrap();
+        assert_eq!(db.count(), 0);
+        assert!(
+            dir.path().join("lock.kitlock").exists(),
+            "open default harus membuat sidecar .kitlock"
+        );
+
+        match Kitmap::open(&path) {
+            Err(KitmapError::AlreadyLocked) => {}
+            other => panic!(
+                "open kedua harus gagal dengan AlreadyLocked, dapat: {:?}",
+                other.map(|_| "Ok".to_string())
+            ),
+        }
+    }
+
+    #[test]
+    fn open_opt_lock_false_skips_kitlock() {
+        // Opsi eksplisit `lock: false` tetap dihormati: tidak ada sidecar dan
+        // proses kedua boleh membuka (opsi untuk skenario manual-concurrency).
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nolock.kitmap");
+        let opts = KitmapOptions {
+            lock: false,
+            ..KitmapOptions::default()
+        };
+
+        let db = Kitmap::open_opt(&path, opts.clone()).unwrap();
+        db.insert(json!({"id": 1, "name": "ali"})).unwrap();
+        assert!(
+            !dir.path().join("nolock.kitlock").exists(),
+            "lock:false tidak boleh membuat .kitlock"
+        );
+
+        let db2 = Kitmap::open_opt(&path, opts).unwrap();
+        assert_eq!(db2.count(), 1, "buka kedua dengan lock:false harus sukses");
+    }
+
+    #[test]
+    fn open_with_schema_default_lock_enforced() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Person {
+            id: u64,
+            name: String,
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("schema_lock.kitmap");
+
+        let _db: Kitmap<Person> = Kitmap::open_with_schema(&path).unwrap();
+        assert!(
+            dir.path().join("schema_lock.kitlock").exists(),
+            "open_with_schema default juga harus membuat .kitlock"
+        );
+
+        match Kitmap::open_with_schema::<Person>(&path) {
+            Err(KitmapError::AlreadyLocked) => {}
+            other => panic!(
+                "open_with_schema kedua harus AlreadyLocked, dapat: {:?}",
+                other.map(|_| "Ok".to_string())
+            ),
+        }
+    }
+
+    #[test]
     fn create_writes_valid_empty_kitmap_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("created.kitmap");
@@ -1210,6 +1794,111 @@ mod tests {
     }
 
     #[test]
+    fn create_with_schema_opt_pre_registers_index() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct User {
+            id: u64,
+            name: String,
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("schema_created_idx.kitmap");
+
+        let options = KitmapOptions::new().with_index("name");
+        let created = Kitmap::create_with_schema_opt::<User>(&path, options).unwrap();
+        assert!(path.exists());
+
+        // Buka ulang TANPA opsi → index tetap aktif (pre-register persist di catalog).
+        let db = Kitmap::open_with_schema::<User>(&created).unwrap();
+        assert!(
+            db.indexes().contains(&"name".to_string()),
+            "index 'name' harus pre-register saat create",
+        );
+
+        for (i, name) in ["ali", "budi", "citra", "dewi"].iter().enumerate() {
+            db.insert(User { id: (i + 1) as u64, name: (*name).into() }).unwrap();
+        }
+
+        // Query Eq field 'name' → via index, hasil benar.
+        let ids = db.query().which(json!({"name": "citra"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![3]);
+    }
+
+    #[test]
+    fn create_with_schema_opt_default_no_index() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct User {
+            id: u64,
+            name: String,
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("schema_created_no_idx.kitmap");
+
+        Kitmap::create_with_schema_opt::<User>(&path, KitmapOptions::default()).unwrap();
+
+        let db = Kitmap::open_with_schema::<User>(&path).unwrap();
+        assert!(db.indexes().is_empty(), "tanpa opsi index → catalog kosong");
+    }
+
+    #[test]
+    fn info_reports_header_file_and_indexes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("info.kitmap");
+        let db = Kitmap::open(&path).unwrap();
+
+        db.insert(json!({"id": 1, "name": "ali", "age": 30})).unwrap();
+        db.insert(json!({"id": 2, "name": "budi", "age": 25})).unwrap();
+        db.create_index("name").unwrap();
+
+        let info = db.info().unwrap();
+        assert_eq!(info.path, path.to_string_lossy());
+        assert!(info.file_size > 0, "file harus punya ukuran > 0");
+        assert_eq!(info.header.version, 3);
+        assert_eq!(info.header.doc_count, 2);
+        assert_eq!(info.header.page_size, 4096);
+        assert!(info.header.cold_start_offset > 0);
+        assert!(info.header.hot_slot_offset >= info.header.cold_start_offset);
+        assert_eq!(info.header.schema_fingerprint, 0, "open() tanpa skema → fingerprint 0");
+
+        assert_eq!(
+            info.indexes.iter().map(|i| i.field.as_str()).collect::<Vec<_>>(),
+            vec!["name"],
+        );
+        assert!(info.indexes[0].root_page_id > 0);
+        assert_eq!(info.cache_limit_bytes, None);
+        assert!(info.lock, "default lock harus true");
+    }
+
+    #[test]
+    fn info_reflects_options_and_schema_fingerprint() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct User {
+            id: u64,
+            name: String,
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("info_opts.kitmap");
+        let options = KitmapOptions::new()
+            .with_index("name")
+            .with_cache_limit_bytes(1024 * 1024)
+            .with_lock(false);
+        let db = Kitmap::open_with_schema_opt::<User>(&path, options).unwrap();
+        db.insert(User { id: 1, name: "ali".into() }).unwrap();
+
+        let info = db.info().unwrap();
+        assert_eq!(info.cache_limit_bytes, Some(1024 * 1024));
+        assert!(!info.lock);
+        assert_ne!(info.header.schema_fingerprint, 0, "open_with_schema → fingerprint ter-set");
+        assert_eq!(
+            info.indexes.iter().map(|i| i.field.as_str()).collect::<Vec<_>>(),
+            vec!["name"],
+        );
+        assert_eq!(info.header.doc_count, 1);
+    }
+
+    #[test]
     fn insert_and_get() {
         let (_dir, db) = test_db("insert_get");
         let id = db.insert(json!({"id": 1, "name": "ali", "age": 30})).unwrap();
@@ -1233,6 +1922,7 @@ mod tests {
         assert_eq!(db.count(), 1);
 
         // Buka ulang pakai path apa pun (dengan atau tanpa ekstensi) → file sama.
+        drop(db); // release lock sebelum buka ulang
         let db2 = Kitmap::open(&with_ext).unwrap();
         assert_eq!(db2.count(), 1);
         assert_eq!(db2.get_by_id(1).unwrap().unwrap().data["name"], "ali");
@@ -1294,7 +1984,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
 
         // Header — metadata file lengkap.
-        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["version"], 3);
         assert_eq!(parsed["page_size"], 4096);
         assert_eq!(parsed["header"]["doc_count"], 3);
         assert!(parsed["header"]["root_page_id"].is_number());
@@ -1366,6 +2056,7 @@ mod tests {
             schema_fingerprint::<User>()
         );
 
+        drop(db); // release lock sebelum buka ulang
         let db2 = Kitmap::open_with_schema::<User>(&no_ext).unwrap();
         assert_eq!(db2.count(), 1);
         assert!(!old_path(&with_ext).exists(), "fp sama → fast path");
@@ -1893,9 +2584,36 @@ mod tests {
     }
 
     #[test]
+    fn compact_does_not_leave_temp_lock_sidecar() {
+        // Regresi T-038: temp compact dibuka dengan `lock: false`, jadi tidak
+        // ada sidecar `.compact.*.kitlock` yang tertinggal di direktori.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lockless_compact.kitmap");
+        let db = Kitmap::open(&path).unwrap();
+        for i in 1..=50 {
+            db.insert(json!({"id": i, "name": format!("user{i}")})).unwrap();
+        }
+        db.compact().unwrap();
+        drop(db);
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".compact."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "compact tidak boleh meninggalkan file temp/kitlock, dapat: {:?}",
+            leftovers.iter().map(|e| e.file_name().clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn packed_records_share_page_small_file() {
-        // V2: beberapa record dikemas per page — file 7 doc kecil harus jauh
-        // lebih ringan dari 1-record-per-page (sebelumnya ~17KB).
+        use crate::format::{PAGE_SIZE, SLACK_SIZE};
+        // V3: beberapa record dikemas per page — 7 doc kecil harus muat dalam
+        // SATU page data (hot slot). Ukuran file = baseline V3
+        // (header + slack reserve + hot slot), tidak membengkak per record.
         let dir = tempdir().unwrap();
         let path = dir.path().join("packed.kitmap");
         let db = Kitmap::open(&path).unwrap();
@@ -1911,21 +2629,25 @@ mod tests {
             assert_eq!(doc.data["name"], json!(format!("user{i}")));
         }
 
+        // File V3 = header (128) + slack reserve (3MB) + hot slot (4KB).
         let size = std::fs::metadata(&path).unwrap().len();
+        let baseline = HEADER_SIZE + SLACK_SIZE + PAGE_SIZE as u64;
         assert!(
-            size < 10_000,
-            "7 doc kecil harus muat < 10KB, dapat {size} bytes"
+            size <= baseline + PAGE_SIZE as u64,
+            "file V3 = header + slack + hot slot, dapat {size} bytes (baseline {baseline})"
         );
 
-        // Semua record dalam SATU page data (selain root btree).
+        // Semua record dalam SATU page data (hot slot); index cuma root page.
+        let next_data = db.header.read().next_data_page_id;
+        assert_eq!(next_data, 2, "hanya 1 page data yang dipakai: {next_data}");
         let next_page = db.header.read().next_page_id;
-        assert_eq!(next_page, 2, "hanya 1 page data yang dipakai: {next_page}");
+        assert_eq!(next_page, 1, "index hanya root page: {next_page}");
     }
 
     #[test]
     fn update_rewrites_record_without_page_bloat() {
-        // Update = tombstone + append; page yang sama harus dipakai lagi,
-        // bukan alokasi page baru per update.
+        // Update = tombstone + append; page data yang sama harus dipakai lagi,
+        // bukan alokasi page data baru per update.
         let dir = tempdir().unwrap();
         let path = dir.path().join("packed_update.kitmap");
         let db = Kitmap::open(&path).unwrap();
@@ -1940,6 +2662,291 @@ mod tests {
         assert_eq!(db.count(), 3);
         let doc = db.get_by_id(1).unwrap().unwrap();
         assert_eq!(doc.data["age"], 99);
-        assert_eq!(db.header.read().next_page_id, 2, "update memakai page yang sama");
+        assert_eq!(
+            db.header.read().next_data_page_id,
+            2,
+            "update memakai page data yang sama"
+        );
+        assert_eq!(
+            db.header.read().next_page_id,
+            1,
+            "index tidak memakai page baru"
+        );
+    }
+
+    #[test]
+    fn open_opt_bounded_cache_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("opt_bounded.kitmap");
+        let db = Kitmap::open_opt(
+            &path,
+            KitmapOptions {
+                cache_limit_bytes: Some(1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.insert(json!({"id": 1, "name": "ali", "age": 30})).unwrap();
+        for i in 2..200u64 {
+            db.insert(json!({"id": i, "name": format!("user-{i}"), "age": i}))
+                .unwrap();
+        }
+        assert_eq!(db.count(), 199);
+        assert_eq!(db.get_by_id(100).unwrap().unwrap().data["age"], 100);
+        let ids = db
+            .query()
+            .which(json!({"age": {"<": 10}}))
+            .unwrap()
+            .collect_ids()
+            .unwrap();
+        assert_eq!(ids.len(), 8, "age < 10 → id 2..=9 (8 doc)");
+    }
+
+    #[test]
+    fn open_opt_unlimited_matches_default() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("opt_unlimited.kitmap");
+        let db = Kitmap::open_opt(&path, KitmapOptions::new()).unwrap();
+        db.insert(json!({"id": 1, "name": "ali"})).unwrap();
+        assert_eq!(db.get_by_id(1).unwrap().unwrap().data["name"], "ali");
+    }
+
+    // ─── T-036: Secondary index ─────────────────────────────────────────────
+
+    fn indexed_db() -> (tempfile::TempDir, Kitmap) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sindex.kitmap");
+        let db = Kitmap::open(&path).unwrap();
+        db.create_index("name").unwrap();
+        (dir, db)
+    }
+
+    fn seed_users(db: &Kitmap) {
+        for (i, name) in ["ali", "budi", "citra", "dewi", "eki"].iter().enumerate() {
+            db.insert(json!({"id": (i + 1) as u64, "name": name, "age": 20 + i}))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn index_eq_query() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        let ids = db.query().which(json!({"name": "citra"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![3]);
+        // field non-index tetap bisa di-query (fallback full-scan).
+        let ids = db.query().which(json!({"age": 22})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![3]);
+    }
+
+    #[test]
+    fn index_in_query() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        let mut ids = db.query().which(json!({"name": {"in": ["ali", "dewi"]}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 4]);
+    }
+
+    #[test]
+    fn index_range_query() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        // range kombinasi pada field yang di-index.
+        let mut ids = db.query().which(json!({"name": {">=": "citra", "<": "eki"}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![3, 4]);
+        // range pada field index angka.
+        let mut ids = db.query().which(json!({"age": {"<": 22}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn index_update_keeps_consistency() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        // pindahkan nilai field index lewat update.
+        db.update_by_id(2, json!({"name": "zara"})).unwrap();
+        let ids = db.query().which(json!({"name": "budi"})).unwrap().collect_ids().unwrap();
+        assert!(ids.is_empty());
+        let ids = db.query().which(json!({"name": "zara"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![2]);
+        // patch yang tidak menyentuh field index tetap konsisten.
+        db.update_by_id(1, json!({"age": 99})).unwrap();
+        let ids = db.query().which(json!({"name": "ali"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn index_delete_keeps_consistency() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        db.delete_by_id(3).unwrap();
+        let ids = db.query().which(json!({"name": "citra"})).unwrap().collect_ids().unwrap();
+        assert!(ids.is_empty());
+        assert_eq!(db.count(), 4);
+        let ids = db.query().which(json!({"name": "budi"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![2]);
+    }
+
+    #[test]
+    fn index_duplicate_values() {
+        let (_dir, db) = indexed_db();
+        db.insert(json!({"id": 1, "name": "budi", "age": 21})).unwrap();
+        db.insert(json!({"id": 2, "name": "budi", "age": 22})).unwrap();
+        db.insert(json!({"id": 3, "name": "ali", "age": 23})).unwrap();
+        let mut ids = db.query().which(json!({"name": "budi"})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn index_reopen_persists() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sindex_reopen.kitmap");
+        {
+            let db = Kitmap::open(&path).unwrap();
+            db.create_index("name").unwrap();
+            seed_users(&db);
+        }
+        // reopen tanpa index baru → index tetap aktif (baca catalog).
+        let db = Kitmap::open(&path).unwrap();
+        assert!(db.indexes().contains(&"name".to_string()));
+        let ids = db.query().which(json!({"name": "citra"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![3]);
+        let mut ids = db.query().which(json!({"name": {"in": ["ali", "eki"]}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 5]);
+    }
+
+    #[test]
+    fn index_open_with_options_builds_index() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sindex_opts.kitmap");
+        let db = Kitmap::open_opt(
+            &path,
+            KitmapOptions {
+                indexes: vec!["name".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        seed_users(&db);
+        assert!(db.indexes().contains(&"name".to_string()));
+        let ids = db.query().which(json!({"name": "dewi"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![4]);
+    }
+
+    #[test]
+    fn index_created_after_data_includes_all_docs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sindex_late.kitmap");
+        let db = Kitmap::open(&path).unwrap();
+        seed_users(&db);
+        // index dibuat setelah data ada → semua doc harus ikut di-index.
+        db.create_index("name").unwrap();
+        let mut ids = db.query().which(json!({"name": {"in": ["ali", "citra", "zara"]}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn index_compact_rebuild_keeps_query_correct() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        db.delete_by_id(2).unwrap();
+        db.insert(json!({"id": 6, "name": "fajar", "age": 25})).unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.count(), 5);
+        assert!(db.indexes().contains(&"name".to_string()));
+        let ids = db.query().which(json!({"name": "fajar"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![6]);
+        let ids = db.query().which(json!({"name": "budi"})).unwrap().collect_ids().unwrap();
+        assert!(ids.is_empty());
+        let mut ids = db.query().which(json!({"age": {"<": 23}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn index_drop_and_recreate() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        assert!(db.drop_index("name").unwrap());
+        assert!(!db.indexes().contains(&"name".to_string()));
+        // tanpa index → fallback full-scan tetap benar.
+        let ids = db.query().which(json!({"name": "citra"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![3]);
+        assert!(!db.drop_index("name").unwrap());
+        db.create_index("name").unwrap();
+        let ids = db.query().which(json!({"name": "citra"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![3]);
+    }
+
+    #[test]
+    fn index_non_encodable_value_falls_back() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        db.insert(json!({"id": 10, "name": "gani", "tags": ["a", "b"], "age": 30}))
+            .unwrap();
+        // Eq terhadap array (tak bisa di-encode) → harus fallback ke full-scan.
+        let ids = db.query().which(json!({"tags": ["a", "b"]})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![10]);
+        let ids = db.query().which(json!({"name": "gani"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![10]);
+    }
+
+    #[test]
+    fn index_or_ne_notin_fall_back_to_scan() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        let mut ids = db.query().which(json!({"$or": [{"name": "ali"}, {"age": 22}]})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1, 3]);
+        let ids = db.query().which(json!({"name": {"!=": "ali"}})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids.len(), 4);
+        let ids = db.query().which(json!({"name": {"not_in": ["ali", "budi"]}})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn index_number_ordering_correct() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sindex_num.kitmap");
+        let db = Kitmap::open(&path).unwrap();
+        db.create_index("score").unwrap();
+        for i in [5u64, 1, 9, 3, 7] {
+            db.insert(json!({"id": i, "score": i})).unwrap();
+        }
+        let mut ids = db.query().which(json!({"score": {">": 3, "<=": 7}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![5, 7]);
+        let mut ids = db.query().which(json!({"score": {"<": 3}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn index_eq_non_encodable_on_indexed_field_falls_back() {
+        let (_dir, db) = indexed_db();
+        seed_users(&db);
+        db.create_index("tags").unwrap();
+        // Doc dengan nilai array pada field TER-index (tak bisa di-encode ke index).
+        db.insert(json!({"id": 10, "name": "gani", "tags": ["a", "b"], "age": 30}))
+            .unwrap();
+        db.insert(json!({"id": 11, "name": "dini", "tags": "single", "age": 25}))
+            .unwrap();
+        // Eq terhadap array pada field yang di-index → harus fallback full-scan
+        // (bukan hasil kosong dari index scan yang tak mengandung key tsb).
+        let ids = db.query().which(json!({"tags": ["a", "b"]})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![10]);
+        // In mencampur nilai encodable + non-encodable → fallback penuh.
+        let mut ids = db.query().which(json!({"tags": {"in": ["single", ["a", "b"]]}})).unwrap().collect_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![10, 11]);
+        // Index tetap berfungsi normal untuk nilai encodable.
+        let ids = db.query().which(json!({"tags": "single"})).unwrap().collect_ids().unwrap();
+        assert_eq!(ids, vec![11]);
     }
 }
